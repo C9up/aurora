@@ -286,7 +286,16 @@ function isCookieReadable(request: unknown): request is CookieReadableRequest {
 	);
 }
 
-/** Read the allowlisted cookies off the request into a `name → value` seed. */
+/**
+ * Read the allowlisted cookies off the request into a `name → value` seed,
+ * keyed by the plain name `cookie.get` asks for.
+ *
+ * `cookie.set` writes the name through `encodeURIComponent`, so the browser
+ * sends `nebula%3Asidebar` for `nebula:sidebar`, and the host decodes values
+ * but not names: the encoded name is read when the plain one is absent. The
+ * value is taken as the host hands it, already decoded; decoding it again
+ * would turn a `%25` the value holds into a `%`.
+ */
 function readRequestCookies(
 	request: unknown,
 	names: string[],
@@ -299,7 +308,8 @@ function readRequestCookies(
 				request.plainCookie?.<string>(name, undefined, { encoded: false })
 		: (name: string) => request.cookie?.(name);
 	for (const name of names) {
-		const value = read(name);
+		const encoded = encodeURIComponent(name);
+		const value = read(name) ?? (encoded === name ? undefined : read(encoded));
 		if (value !== null && value !== undefined) seed[name] = value;
 	}
 	return seed;

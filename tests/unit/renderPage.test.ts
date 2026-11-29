@@ -695,6 +695,54 @@ describe("aurora > renderPage seeds from either cookie reader", () => {
 	it("seeds nothing when the host reads no cookies at all", async () => {
 		expect(await render({})).toContain('class="w-60"');
 	});
+
+	it("reads a cookie under the encoded name cookie.set gave it in the browser", async () => {
+		// nebula's sidebar: cookie.set('nebula:sidebar', …) writes
+		// `nebula%3Asidebar`, and the host decodes values, not names. Read
+		// under the raw name only, the seed stayed empty and the page
+		// rendered expanded, then collapsed on hydration.
+		const pages = new Pages({ root: FIXTURES });
+		pages.register("NebulaSidebar", () => {
+			const collapsed = cookieState("nebula:sidebar", false, booleanCookie);
+			return html`<aside class="${() => (collapsed() ? "w-16" : "w-60")}"></aside>`;
+		});
+		const jar: Record<string, string> = { "nebula%3Asidebar": "1" };
+		const { ctx, getBody } = makeCtx();
+		ctx.request = { plainCookie: (name: string) => jar[name] ?? null };
+		vi.stubGlobal("document", undefined);
+		try {
+			await renderPage(
+				ctx,
+				pages,
+				"NebulaSidebar",
+				{},
+				{ cookies: ["nebula:sidebar"] },
+			);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+
+		expect(getBody()).toContain('class="w-16"');
+	});
+
+	it("prefers the plain name when the request carries both spellings", async () => {
+		const pages = new Pages({ root: FIXTURES });
+		pages.register("Both", () => {
+			const collapsed = cookieState("a:b", false, booleanCookie);
+			return html`<aside class="${() => (collapsed() ? "w-16" : "w-60")}"></aside>`;
+		});
+		const jar: Record<string, string> = { "a:b": "1", "a%3Ab": "0" };
+		const { ctx, getBody } = makeCtx();
+		ctx.request = { plainCookie: (name: string) => jar[name] ?? null };
+		vi.stubGlobal("document", undefined);
+		try {
+			await renderPage(ctx, pages, "Both", {}, { cookies: ["a:b"] });
+		} finally {
+			vi.unstubAllGlobals();
+		}
+
+		expect(getBody()).toContain('class="w-16"');
+	});
 });
 
 describe("aurora > renderPage > jsonLd", () => {
