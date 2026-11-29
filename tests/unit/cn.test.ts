@@ -36,6 +36,15 @@ describe("aurora > twMerge — same group, last wins", () => {
 		expect(twMerge("text-sm text-lg")).toBe("text-lg");
 	});
 
+	it("files text-base with the font sizes, not the colours", () => {
+		expect(cn("text-sm text-brand-foreground", "text-base")).toBe(
+			"text-brand-foreground text-base",
+		);
+		expect(cn("text-base text-red-500", "text-xs")).toBe(
+			"text-red-500 text-xs",
+		);
+	});
+
 	it("keeps unrelated utilities", () => {
 		expect(twMerge("px-2 py-1 font-bold text-sm")).toBe(
 			"px-2 py-1 font-bold text-sm",

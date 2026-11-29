@@ -355,7 +355,15 @@ const RULES: GroupRule[] = [
 	},
 	{
 		id: "font-size",
-		pre: [["text", (r) => isTshirt(r) || isLength(r) || isArbitraryLength(r)]],
+		// `base` is a font size only: no shadow or radius scale has it, so it
+		// stays out of TSHIRT.
+		pre: [
+			[
+				"text",
+				(r) =>
+					isTshirt(r) || r === "base" || isLength(r) || isArbitraryLength(r),
+			],
+		],
 	},
 	{ id: "text-color", pre: [["text", any]] },
 	{ id: "leading", pre: [["leading", any]] },
