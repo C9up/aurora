@@ -273,7 +273,10 @@ export function resolveBrowserPackages(
 		);
 		if (!pkg) continue;
 		const clash = seen.get(pkg.slug);
-		if (clash !== undefined && clash !== specifier) {
+		// Listed twice (a default an app also names in `browserPackages`): one
+		// package, one mount. A second copy would register the same route twice.
+		if (clash === specifier) continue;
+		if (clash !== undefined) {
 			throw new E_AURORA_BROWSER_PACKAGE_CLASH([
 				clash,
 				specifier,
@@ -289,8 +292,15 @@ export function resolveBrowserPackages(
 /**
  * The packages aurora serves without being asked.
  *
- * Both are its own optional peers and both are imported by code aurora
- * generates or ships, so an app that installed them should not also have to
- * wire them. Anything else goes in `config.browserPackages`.
+ * Each is imported by code aurora generates or ships, so an app should not
+ * also have to wire it. `@c9up/flare` is a dependency: aurora's browser
+ * runtime imports it (`errors.js`), and pnpm does not hoist it into the app, so
+ * the app could not name it itself. `@c9up/comet` and `@c9up/chronos` are
+ * optional peers, skipped when absent. Anything else goes in
+ * `config.browserPackages`.
  */
-export const DEFAULT_BROWSER_PACKAGES = ["@c9up/comet", "@c9up/chronos"];
+export const DEFAULT_BROWSER_PACKAGES = [
+	"@c9up/flare",
+	"@c9up/comet",
+	"@c9up/chronos",
+];

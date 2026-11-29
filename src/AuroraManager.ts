@@ -80,8 +80,9 @@ export interface AuroraManagerConfig {
 	/**
 	 * Extra packages to serve to the browser, by bare specifier.
 	 *
-	 * `@c9up/comet` and `@c9up/chronos` are served already — aurora's own
-	 * optional peers, imported by code it generates. Anything else an app wants
+	 * `@c9up/flare` (which aurora's browser runtime imports), `@c9up/comet` and
+	 * `@c9up/chronos` are served already, as code aurora ships or generates
+	 * imports them. Anything else an app wants
 	 * importable without a bundler goes here:
 	 *
 	 *   browserPackages: ['@c9up/atom']
@@ -91,7 +92,7 @@ export interface AuroraManagerConfig {
 	 * package's `exports["."]` declares under `browser`, else under `import`,
 	 * else `dist/index.js` — so a package with a separate browser build needs no
 	 * hand-written `importmap`. A package that is not installed is skipped in
-	 * silence, as the built-in two are.
+	 * silence, as the optional built-ins are.
 	 */
 	browserPackages?: string[];
 	/**

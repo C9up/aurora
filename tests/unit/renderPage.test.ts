@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
@@ -10,6 +11,33 @@ const FIXTURES = resolve(
 	dirname(fileURLToPath(import.meta.url)),
 	"../fixtures/pages",
 );
+const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "../../src");
+
+/**
+ * Every bare specifier the browser loads at run time from `entries`, following
+ * their relative imports. Type-only imports are erased by tsc and left out.
+ */
+function browserBareImports(entries: readonly string[]): Set<string> {
+	const bare = new Set<string>();
+	const seen = new Set<string>();
+	const queue = entries.map((entry) => resolve(SRC, entry));
+	const statement =
+		/^(?:import|export)(?!\s+type\b)(?:[^;"']*?\bfrom)?\s*["']([^"']+)["']/gm;
+	for (let file = queue.shift(); file !== undefined; file = queue.shift()) {
+		if (seen.has(file)) continue;
+		seen.add(file);
+		const source = readFileSync(file, "utf8");
+		for (const [, specifier] of source.matchAll(statement)) {
+			if (specifier === undefined) continue;
+			if (specifier.startsWith(".")) {
+				queue.push(resolve(dirname(file), specifier.replace(/\.js$/, ".ts")));
+			} else if (!specifier.startsWith("node:")) {
+				bare.add(specifier);
+			}
+		}
+	}
+	return bare;
+}
 
 function makeCtx(): {
 	ctx: RenderHttpContext;
@@ -131,6 +159,39 @@ describe("aurora > renderPage", () => {
 		);
 		// …and the RPC subpath itself is importmapped (no app-side entry needed).
 		expect(getBody()).toContain('"@c9up/aurora/rpc":"/__assets/aurora/rpc.js"');
+	});
+
+	it("importmaps every package aurora's browser runtime imports, @c9up/flare included", async () => {
+		// errors.js imports @c9up/flare; left out of the importmap, the bare
+		// specifier failed to resolve and no page hydrated. pnpm does not hoist
+		// flare into the app, so the app had no way to name it itself.
+		const imported = browserBareImports([
+			"index.ts",
+			"rpc.ts",
+			"relay.ts",
+			"hydrate.ts",
+			"ssr.ts",
+		]);
+		expect(imported).toContain("@c9up/flare");
+		const manager = new AuroraManager({ pages: { root: FIXTURES } });
+		const { ctx, getBody } = makeCtx();
+		await manager.render(ctx, "Hello", { name: "World" });
+		const out = getBody();
+		for (const specifier of imported) {
+			expect(out).toContain(`"${specifier}":"/__assets/`);
+		}
+	});
+
+	it("serves a default package once when the app also lists it", () => {
+		// The workaround apps used for the missing flare entry: listing it again
+		// must not mount the same route twice.
+		const manager = new AuroraManager({
+			pages: { root: FIXTURES },
+			browserPackages: ["@c9up/flare"],
+		});
+		expect(
+			manager.browserPackages.filter((pkg) => pkg.specifier === "@c9up/flare"),
+		).toHaveLength(1);
 	});
 
 	it("importmaps every browser-facing subpath, and no node-only one", async () => {
