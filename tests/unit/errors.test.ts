@@ -1,4 +1,5 @@
 import { Exception } from "@c9up/flare";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { errors, urlFor } from "../../src/index.js";
 import { Pages, errors as serverErrors } from "../../src/server.js";
@@ -47,5 +48,18 @@ describe("aurora > errors", () => {
 		const root = new Error("underlying");
 		const wrapped = new errors.E_AURORA_INTERNAL(["boom"], { cause: root });
 		expect(wrapped.cause).toBe(root);
+	});
+});
+
+describe("errors export", () => {
+	it("is exported without an export namespace, which Metro's Babel preset does not compile", () => {
+		// From the package root, where vitest runs: Vite rewrites
+		// `new URL(…, import.meta.url)` into an asset URL.
+		const sources = ts.sys.readDirectory(ts.sys.resolvePath("src"), [".ts"]);
+		expect(sources.length).toBeGreaterThan(0);
+		const offenders = sources.filter((file) =>
+			/^\s*export\s*\*\s*as\s/m.test(ts.sys.readFile(file) ?? ""),
+		);
+		expect(offenders).toEqual([]);
 	});
 });

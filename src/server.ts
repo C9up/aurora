@@ -16,7 +16,11 @@ export {
 	type AuroraManagerConfig,
 	defineConfig,
 } from "./AuroraManager.js";
-export * as errors from "./errors.js";
+
+// Not `export * as errors from`: React Native's Babel preset (what Metro runs
+// over node_modules) does not transform an export namespace, and the bundle fails.
+import * as errors from "./errors.js";
+
 export {
 	type AuroraRequestRenderer,
 	auroraContext,
@@ -45,3 +49,4 @@ export {
 	type ServeAssetsOptions,
 	serveAssets,
 } from "./server/serveAssets.js";
+export { errors };
