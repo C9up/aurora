@@ -1230,21 +1230,51 @@ export function bindElementEffect(
  * last. Compared with what it wrote, not with what the element holds: a
  * `.value` the user typed over is the user's until the bound value changes,
  * and a re-run caused by something else put the old value back over it.
+ *
+ * `hydrating`: the element came from the server, and the person may have
+ * typed or clicked before the script ran. Its first value is then adopted
+ * rather than written over (see `changedByUser`).
  */
 export function propertyWriter(
 	el: Element,
 	name: string,
+	hydrating = false,
 ): (v: unknown) => boolean {
 	let last: { value: unknown } | undefined;
+	let adopting = hydrating;
 	return (v) => {
 		assertPropertyValue(el, name, v);
 		const next = guardUrlProperty(el.localName, name, v);
 		if (last !== undefined && Object.is(last.value, next)) return false;
 		last = { value: next };
+		if (adopting) {
+			adopting = false;
+			if (changedByUser(el, name)) return false;
+		}
 		// Reflect.set writes the property without a cast.
 		Reflect.set(el, name, next);
 		return true;
 	};
+}
+
+/**
+ * Whether the person changed a form control's `value` or `checked` away from
+ * what the markup holds. The server writes `.value` as an `<input>`'s
+ * `value` attribute and as a `<textarea>`'s content, both read back as
+ * `defaultValue`; `checked` and `selected` have their attribute twins too.
+ */
+function changedByUser(el: Element, name: string): boolean {
+	if (name === "value") {
+		if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)
+			return el.value !== el.defaultValue;
+		if (el instanceof HTMLSelectElement)
+			return Array.from(el.options).some(
+				(option) => option.selected !== option.defaultSelected,
+			);
+	}
+	if (name === "checked" && el instanceof HTMLInputElement)
+		return el.checked !== el.defaultChecked;
+	return false;
 }
 
 /**

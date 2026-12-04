@@ -166,6 +166,63 @@ describe("a property binding", () => {
 		name("Grace");
 		expect(input.value).toBe("Grace");
 	});
+
+	it("keeps what the person typed into a server-rendered field before the script ran", () => {
+		const name = signal("Ada");
+		const view = () => html`<input .value=${() => name()} />`;
+		const root = mountHost();
+		root.innerHTML = renderToString(view());
+		const input = root.querySelector("input");
+		if (input === null) throw new Error("no input");
+		input.value = "Ada Lovelace";
+		hydrate(root, view);
+		expect(input.value).toBe("Ada Lovelace");
+		name("Grace");
+		expect(input.value).toBe("Grace");
+	});
+
+	it("keeps a textarea's typed text and a static value's typed text", () => {
+		const view = () =>
+			html`<textarea .value=${() => "notes"}></textarea><input .value=${"fixed"} />`;
+		const root = mountHost();
+		root.innerHTML = renderToString(view());
+		const textarea = root.querySelector("textarea");
+		const input = root.querySelector("input");
+		if (textarea === null || input === null) throw new Error("no field");
+		textarea.value = "notes, typed";
+		input.value = "fixed, typed";
+		hydrate(root, view);
+		expect(textarea.value).toBe("notes, typed");
+		expect(input.value).toBe("fixed, typed");
+	});
+
+	it("keeps a box the person ticked before the script ran", () => {
+		const accepted = signal(false);
+		const view = () =>
+			html`<input type="checkbox" .checked=${() => accepted()} />`;
+		const root = mountHost();
+		root.innerHTML = renderToString(view());
+		const box = root.querySelector("input");
+		if (box === null) throw new Error("no box");
+		box.checked = true;
+		hydrate(root, view);
+		expect(box.checked).toBe(true);
+		accepted(true);
+		accepted(false);
+		expect(box.checked).toBe(false);
+	});
+
+	it("still writes the bound state into a control nobody touched", () => {
+		const accepted = signal(true);
+		const view = () =>
+			html`<input .value=${() => "Ada"} /><input type="checkbox" .checked=${() => accepted()} />`;
+		const root = mountHost();
+		root.innerHTML = renderToString(view());
+		hydrate(root, view);
+		const [input, box] = root.querySelectorAll("input");
+		expect(input?.value).toBe("Ada");
+		expect(box?.checked).toBe(true);
+	});
 });
 
 describe("a keyed list", () => {

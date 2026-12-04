@@ -1199,7 +1199,7 @@ function hydratePropSlot(
 	value: unknown,
 	cleanups: Disposer[],
 ): void {
-	const write = propertyWriter(el, slot.name);
+	const write = propertyWriter(el, slot.name, true);
 	if (isSignal(value) || typeof value === "function") {
 		bindElementEffect(
 			el,
