@@ -379,6 +379,10 @@ export function forward(): void {
  * {@link redirect}, which reloads). Emits a `popstate` event so reactive URL
  * consumers — e.g. {@link queryParam} or a router — pick up the change. No-op
  * during SSR.
+ *
+ * Under page visits (photon), the address changes in place and the page stays
+ * as it is: photon acts only on the browser's own back/forward. To load
+ * another page, make a visit (a link, or photon's `router.visit`).
  */
 export function navigate(url: string): void {
 	if (typeof window === "undefined") return;
