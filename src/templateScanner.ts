@@ -193,6 +193,55 @@ type ScriptState =
 	| "double-escaped-less-than"
 	| "double-escape-end";
 
+/** One entry of the scanner's stack of foreign content and integration points. */
+interface ScannerMode {
+	readonly name: string;
+	readonly mode: "foreign" | "html" | "code";
+}
+
+/**
+ * A {@link TemplateScanner}'s whole state, from `snapshot()`. Opaque to its
+ * callers: they hand it back to `isAt()` or `replay()`, and read nothing in it.
+ */
+export interface ScannerState {
+	readonly markup: MarkupState;
+	readonly declaration: string;
+	readonly inTag: boolean;
+	readonly quote: string;
+	readonly part: TagPart;
+	readonly tag: string;
+	readonly tagMayBeRaw: boolean;
+	readonly closing: boolean;
+	readonly rawText: string;
+	readonly script: ScriptState;
+	readonly scriptBuffer: string;
+	readonly modes: readonly ScannerMode[] | undefined;
+	readonly foreign: boolean;
+	readonly solidus: boolean;
+	readonly attribute: string;
+	readonly attributeCount: number;
+	readonly valueLength: number;
+	readonly valuesBegun: number;
+	readonly type: string | undefined;
+	readonly readingType: boolean;
+}
+
+/** Two mode stacks with the same entries; no stack yet is an empty one. */
+function sameModes(
+	a: readonly ScannerMode[] | undefined,
+	b: readonly ScannerMode[] | undefined,
+): boolean {
+	const left = a ?? [];
+	const right = b ?? [];
+	if (left.length !== right.length) return false;
+	for (let i = 0; i < left.length; i++) {
+		if (left[i]?.name !== right[i]?.name || left[i]?.mode !== right[i]?.mode) {
+			return false;
+		}
+	}
+	return true;
+}
+
 /**
  * Elements whose content the HTML parser does not read as markup.
  *
@@ -430,7 +479,7 @@ export class TemplateScanner {
 	 * an `<svg>` inside THAT suspends them again. A pair of counters cannot tell
 	 * those apart and would refuse a slot in the innermost `<title>`.
 	 */
-	#modes: { name: string; mode: "foreign" | "html" | "code" }[] | undefined;
+	#modes: ScannerMode[] | undefined;
 	/**
 	 * Is the innermost mode foreign content (or code inside it)? Cached, because
 	 * the per-character name tracking asks it and the stack only changes at the
@@ -452,6 +501,8 @@ export class TemplateScanner {
 	 * halves meet.
 	 */
 	#valueLength = 0;
+	/** How many values have begun, ever: tells {@link replay} where one did. */
+	#valuesBegun = 0;
 	/**
 	 * The value of the tag's `type` attribute, as read so far — undefined when
 	 * the tag has none yet. Kept after the tag closes, until the next one opens.
@@ -486,23 +537,35 @@ export class TemplateScanner {
 				continue;
 			}
 			if (this.#quote !== "") {
-				if (char === this.#quote) {
-					this.#quote = "";
-					this.#part = "after-attribute-value";
-					this.#endAttribute();
-				} else {
-					this.#appendValue(char);
-				}
+				// Only the closing quote does anything; the rest is value, taken in
+				// one step.
+				const end = chunk.indexOf(this.#quote, i);
+				this.#appendValueRun(chunk, i, end === -1 ? chunk.length : end);
+				if (end === -1) return;
+				i = end;
+				this.#quote = "";
+				this.#part = "after-attribute-value";
+				this.#endAttribute();
 				continue;
 			}
 			if (this.#inTag) {
 				this.#consumeInTag(char);
 				continue;
 			}
-			// What `<` opens depends on the character after it, which may be in the
+			// In text only `<` does anything, so the scan jumps to the next one.
+			// What it opens depends on the character after it, which may be in the
 			// next chunk — so it is a state, not a lookahead.
-			if (char === "<") this.#markup = "tag-open";
+			const open = chunk.indexOf("<", i);
+			if (open === -1) return;
+			i = open;
+			this.#markup = "tag-open";
 		}
+	}
+
+	/** Characters `from` to `to` of `chunk`, all of them part of a quoted value. */
+	#appendValueRun(chunk: string, from: number, to: number): void {
+		this.#valueLength += to - from;
+		if (this.#readingType) this.#type += chunk.slice(from, to);
 	}
 
 	/**
@@ -740,6 +803,7 @@ export class TemplateScanner {
 	#beginValue(): void {
 		this.#part = "before-attribute-value";
 		this.#valueLength = 0;
+		this.#valuesBegun += 1;
 		// Only the first: the parser drops a repeated attribute.
 		if (this.#attribute === "type" && this.#type === undefined) {
 			this.#type = "";
@@ -1110,6 +1174,108 @@ export class TemplateScanner {
 	/** Characters of the value currently being read that have been consumed. */
 	get valueLength(): number {
 		return this.#valueLength;
+	}
+
+	/**
+	 * Everything the scanner knows, for {@link isAt} and {@link replay}.
+	 *
+	 * The scanner is a pure function of what it was fed: from one state, a chunk
+	 * always leads to the same state. Server-side rendering uses that to read a
+	 * template's static text once — the first render records the state before
+	 * and after each chunk, and a later render that reaches a chunk in the same
+	 * state replays the recorded change instead of scanning it again.
+	 */
+	snapshot(): ScannerState {
+		return {
+			markup: this.#markup,
+			declaration: this.#declaration,
+			inTag: this.#inTag,
+			quote: this.#quote,
+			part: this.#part,
+			tag: this.#tag,
+			tagMayBeRaw: this.#tagMayBeRaw,
+			closing: this.#closing,
+			rawText: this.#rawText,
+			script: this.#script,
+			scriptBuffer: this.#scriptBuffer,
+			// Copied: the stack is pushed and popped in place. Its entries are never
+			// changed once pushed, so they can be shared.
+			modes: this.#modes?.slice(),
+			foreign: this.#foreign,
+			solidus: this.#solidus,
+			attribute: this.#attribute,
+			attributeCount: this.#attributeCount,
+			valueLength: this.#valueLength,
+			valuesBegun: this.#valuesBegun,
+			type: this.#type,
+			readingType: this.#readingType,
+		};
+	}
+
+	/**
+	 * Is the scanner in this state, as far as what a chunk does from it goes?
+	 *
+	 * Every field but the three counters — `attributeCount`, `valueLength` and
+	 * the values begun. They only count: no transition reads them, so a chunk
+	 * moves the scanner the same way whatever they hold. They are also what
+	 * differs from one render to the next — a slot's value is longer, a nested
+	 * template has more attributes — so comparing them would make a template's
+	 * static text miss its record at most renders. {@link replay} carries them.
+	 */
+	isAt(state: ScannerState): boolean {
+		return (
+			this.#markup === state.markup &&
+			this.#declaration === state.declaration &&
+			this.#inTag === state.inTag &&
+			this.#quote === state.quote &&
+			this.#part === state.part &&
+			this.#tag === state.tag &&
+			this.#tagMayBeRaw === state.tagMayBeRaw &&
+			this.#closing === state.closing &&
+			this.#rawText === state.rawText &&
+			this.#script === state.script &&
+			this.#scriptBuffer === state.scriptBuffer &&
+			this.#foreign === state.foreign &&
+			this.#solidus === state.solidus &&
+			this.#attribute === state.attribute &&
+			this.#type === state.type &&
+			this.#readingType === state.readingType &&
+			sameModes(this.#modes, state.modes)
+		);
+	}
+
+	/**
+	 * Move the scanner as a chunk once moved it from `before` to `after`, the
+	 * scanner being {@link isAt} `before`: what consuming that chunk again does.
+	 *
+	 * The counters move by what the chunk added to them. The value length is the
+	 * exception: when a value began inside the chunk, it counts from there, so it
+	 * is `after`'s; otherwise the chunk only lengthened the value already open.
+	 */
+	replay(before: ScannerState, after: ScannerState): void {
+		this.#markup = after.markup;
+		this.#declaration = after.declaration;
+		this.#inTag = after.inTag;
+		this.#quote = after.quote;
+		this.#part = after.part;
+		this.#tag = after.tag;
+		this.#tagMayBeRaw = after.tagMayBeRaw;
+		this.#closing = after.closing;
+		this.#rawText = after.rawText;
+		this.#script = after.script;
+		this.#scriptBuffer = after.scriptBuffer;
+		this.#modes = after.modes?.slice();
+		this.#foreign = after.foreign;
+		this.#solidus = after.solidus;
+		this.#attribute = after.attribute;
+		this.#type = after.type;
+		this.#readingType = after.readingType;
+		this.#attributeCount += after.attributeCount - before.attributeCount;
+		this.#valueLength =
+			after.valuesBegun === before.valuesBegun
+				? this.#valueLength + after.valueLength - before.valueLength
+				: after.valueLength;
+		this.#valuesBegun += after.valuesBegun - before.valuesBegun;
 	}
 
 	/**

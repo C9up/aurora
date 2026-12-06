@@ -21,6 +21,7 @@ import {
 	assertNotMarkup,
 	type BindablePosition,
 	prepareTemplate,
+	type ScannerState,
 	TemplateScanner,
 } from "./templateScanner.js";
 import { isTemplateResult, type TemplateResult } from "./types.js";
@@ -127,6 +128,38 @@ interface HeldValue {
 	fromSlot: boolean;
 }
 
+/** Where the scanner went over a segment's static text, from where. */
+interface StaticTransition {
+	/** The text scanned: a segment loses a closing quote on some renders only. */
+	readonly text: string;
+	readonly before: ScannerState;
+	readonly after: ScannerState;
+}
+
+/**
+ * The last transition recorded for each segment of a template, by its prepared
+ * strings — one array per template, which lives as long as the template does.
+ *
+ * Re-scanning every static chunk character by character at each render was 18%
+ * of the CPU of a page request; the chunks never change, and neither, almost
+ * always, does the state a render reaches them in.
+ */
+const TRANSITIONS = new WeakMap<
+	readonly string[],
+	(StaticTransition | undefined)[]
+>();
+
+function staticTransitions(
+	strings: readonly string[],
+): (StaticTransition | undefined)[] {
+	let transitions = TRANSITIONS.get(strings);
+	if (transitions === undefined) {
+		transitions = [];
+		TRANSITIONS.set(strings, transitions);
+	}
+	return transitions;
+}
+
 /** In the context `result` was written under — see `runInTemplateContext`. */
 function stringifyTemplateResult(result: TemplateResult): string {
 	// Before stringifying, so a render that throws still ends what it began.
@@ -162,6 +195,32 @@ function stringifyTemplate(result: TemplateResult): string {
 	 */
 	let pendingInputValue: { value: unknown } | undefined;
 	const scanner = new TemplateScanner();
+	const transitions = staticTransitions(strings);
+
+	/**
+	 * Move the scanner over the static text of segment `index`, replaying the
+	 * change recorded at an earlier render when it starts from the same state.
+	 *
+	 * Only the input of the context checks is cached, never a check: what a
+	 * slot gets is decided as before, from the scanner's state, which is the
+	 * state scanning the chunk again would have reached. A state that differs
+	 * — a slot before it left a tag open, say — scans the chunk as the first
+	 * render did, and records that.
+	 */
+	const consumeStatic = (text: string, index: number): void => {
+		const known = transitions[index];
+		if (
+			known !== undefined &&
+			known.text === text &&
+			scanner.isAt(known.before)
+		) {
+			scanner.replay(known.before, known.after);
+			return;
+		}
+		const before = scanner.snapshot();
+		scanner.consume(text);
+		transitions[index] = { text, before, after: scanner.snapshot() };
+	};
 
 	/** Emit the held value, guarded once, and go back to writing straight out. */
 	const release = (): void => {
@@ -195,8 +254,11 @@ function stringifyTemplate(result: TemplateResult): string {
 	 * character by character. It has to: one reading after a chunk cannot say
 	 * WHICH value ended if another one opened behind it, and `href="/a" id="b"`
 	 * arrives as a single chunk.
+	 *
+	 * `index` is set when `text` is the static text of that segment, which a
+	 * later render may not have to scan again — see `consumeStatic`.
 	 */
-	const write = (text: string): void => {
+	const write = (text: string, index?: number): void => {
 		if (text === "") return;
 		if (
 			(pendingContent !== undefined || pendingInputValue !== undefined) &&
@@ -226,11 +288,11 @@ function stringifyTemplate(result: TemplateResult): string {
 			}
 			return;
 		}
-		writeMarkup(text);
+		writeMarkup(text, index);
 	};
 
 	/** Append markup outside the `.value` path: hold a URL value, or write it out. */
-	const writeMarkup = (text: string): void => {
+	const writeMarkup = (text: string, index?: number): void => {
 		if (text === "") return;
 		if (held !== undefined) {
 			const end = scanner.valueEndIn(text);
@@ -250,7 +312,8 @@ function stringifyTemplate(result: TemplateResult): string {
 			write(text.slice(end + 1));
 			return;
 		}
-		scanner.consume(text);
+		if (index === undefined) scanner.consume(text);
+		else consumeStatic(text, index);
 		const position = scanner.position;
 		if (
 			// A value that has opened: right after `=` it has not, and its end
@@ -328,7 +391,7 @@ function stringifyTemplate(result: TemplateResult): string {
 			// Only a quoted directive leaves a closing quote to swallow.
 			pendingClosingQuote = quote === "" ? undefined : quote;
 		}
-		write(segment);
+		write(segment, i);
 		if (propertyName !== undefined) {
 			// Refused here too, though the server writes no `.prop` but `.value`: a
 			// template must not render on one path and throw on the other.
