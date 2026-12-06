@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clsx, cn, twMerge } from "../../src/cn.js";
+import { clsx, cn, mergedClassLists, twMerge } from "../../src/cn.js";
 
 describe("aurora > clsx", () => {
 	it("joins strings and drops falsy values", () => {
@@ -259,5 +259,38 @@ describe("aurora > cn", () => {
 	it("returns an empty string for no/empty input", () => {
 		expect(cn()).toBe("");
 		expect(cn(false, null, undefined, "")).toBe("");
+	});
+});
+
+describe("aurora > twMerge — merges a class string once", () => {
+	/**
+	 * Merging walks the rule table for every class, and a server renders the
+	 * same component variants at every request: without a cache, `cn` was a
+	 * quarter of the CPU of a page render.
+	 */
+	it("answers a class string it has merged from the cache, without merging it again", () => {
+		const input = "px-2 py-1 px-4 cache-probe-a";
+		expect(cn(input)).toBe("py-1 px-4 cache-probe-a");
+		expect(mergedClassLists.get(input)).toBe("py-1 px-4 cache-probe-a");
+		// A forged answer comes back as is: the second call read the cache and
+		// did not parse the string again.
+		mergedClassLists.set(input, "forged");
+		expect(cn(input)).toBe("forged");
+		mergedClassLists.set(input, "py-1 px-4 cache-probe-a");
+	});
+
+	it("keeps a bounded number of class strings, as data in a class must not grow it with traffic", () => {
+		for (let i = 0; i < 2000; i++) twMerge(`w-[${i}px] p-2 p-4`);
+		expect(mergedClassLists.size).toBeLessThanOrEqual(500);
+		// The most recent ones are still merged right, the cache evicted the oldest.
+		expect(twMerge("w-[1999px] p-2 p-4")).toBe("w-[1999px] p-4");
+		expect(twMerge("w-[0px] p-2 p-4")).toBe("w-[0px] p-4");
+	});
+
+	it("merges a new combination of known classes like a fresh one", () => {
+		expect(twMerge("text-sm text-red-500")).toBe("text-sm text-red-500");
+		expect(twMerge("text-red-500 text-sm text-lg text-blue-500")).toBe(
+			"text-lg text-blue-500",
+		);
 	});
 });

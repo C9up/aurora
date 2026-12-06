@@ -950,10 +950,87 @@ function parse(className: string): Parsed {
 	return { className, scope, groupId: resolveGroup(lookup) };
 }
 
+// ─── caches ──────────────────────────────────────────────────────────────────
+
+/**
+ * A `Map` that keeps its `limit` most recently used entries.
+ *
+ * Bounded because the keys come from the page: a class string can carry data
+ * (`w-[${width}px]`), and a server renders for every visitor, so an unbounded
+ * memo would grow with traffic. A `Map` iterates in insertion order, so moving
+ * an entry to the end on each hit makes its first key the least recently used.
+ */
+class RecentlyUsed<V> {
+	readonly #entries = new Map<string, V>();
+	readonly #limit: number;
+
+	constructor(limit: number) {
+		this.#limit = limit;
+	}
+
+	get(key: string): V | undefined {
+		const value = this.#entries.get(key);
+		if (value !== undefined) {
+			this.#entries.delete(key);
+			this.#entries.set(key, value);
+		}
+		return value;
+	}
+
+	set(key: string, value: V): void {
+		this.#entries.delete(key);
+		this.#entries.set(key, value);
+		if (this.#entries.size > this.#limit) {
+			const oldest = this.#entries.keys().next();
+			if (oldest.done !== true) this.#entries.delete(oldest.value);
+		}
+	}
+
+	get size(): number {
+		return this.#entries.size;
+	}
+}
+
+/**
+ * Merged class strings, by the string `twMerge` was given.
+ *
+ * The same few strings come back at every render — a component's variants —
+ * and merging one walks the whole rule table for each of its classes. Without
+ * it, `cn` was a quarter of the CPU of a server render. 500 entries, as
+ * upstream tailwind-merge keeps.
+ *
+ * @internal exported for the tests that pin the cache
+ */
+export const mergedClassLists = new RecentlyUsed<string>(500);
+
+/**
+ * Each class's scope and group, by class name: a class string not yet merged is
+ * still made of classes seen before, so a new combination of them skips the
+ * rule table too. Larger than {@link mergedClassLists}, because a page uses
+ * more distinct classes than distinct class strings.
+ */
+const parsedClasses = new RecentlyUsed<Parsed>(2000);
+
+function parseCached(className: string): Parsed {
+	const known = parsedClasses.get(className);
+	if (known !== undefined) return known;
+	const parsed = parse(className);
+	parsedClasses.set(className, parsed);
+	return parsed;
+}
+
 // ─── twMerge ─────────────────────────────────────────────────────────────────
 
 /** Resolve Tailwind class conflicts: within a variant scope, the last class of each group wins. */
 export function twMerge(classList: string): string {
+	const known = mergedClassLists.get(classList);
+	if (known !== undefined) return known;
+	const merged = mergeClasses(classList);
+	mergedClassLists.set(classList, merged);
+	return merged;
+}
+
+function mergeClasses(classList: string): string {
 	const classes = classList.split(/\s+/).filter(Boolean);
 	const claimed = new Set<string>();
 	const kept: string[] = [];
@@ -962,7 +1039,7 @@ export function twMerge(classList: string): string {
 	for (let i = classes.length - 1; i >= 0; i--) {
 		const cls = classes[i];
 		if (cls === undefined) continue;
-		const { scope, groupId } = parse(cls);
+		const { scope, groupId } = parseCached(cls);
 		if (groupId === null) {
 			kept.push(cls); // unknown class — never conflicts
 			continue;
