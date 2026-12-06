@@ -18,7 +18,7 @@ import { existsSync } from "node:fs";
 import { resolve as resolvePath, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runsInDevelopment } from "./devMode.js";
-import { newestMtime, registerDevPageHooks } from "./devPageReload.js";
+import { registerDevPageHooks, treeStamp } from "./devPageReload.js";
 import {
 	E_AURORA_ILLEGAL_PAGE_NAME,
 	E_AURORA_PAGE_IMPORT_FAILED,
@@ -58,9 +58,9 @@ export interface PagesConfig {
 }
 
 /**
- * `Pages` is a tiny resolver — no caching, no glob, no magic. The
- * server imports the module dynamically on every render so editors +
- * `--watch` reloads pick up changes immediately. Apps that want a
+ * `Pages` is a tiny resolver — no glob, no magic. A page is imported
+ * from disk the first time it renders, and again in development whenever
+ * a file under the root has changed since. Apps that want a
  * pre-registered map (e.g. when pages are bundled into one entry) can
  * call `register()` to short-circuit the disk lookup.
  */
@@ -70,6 +70,15 @@ export class Pages {
 	readonly extension: string;
 
 	readonly #registry = new Map<string, PageFactory>();
+	/**
+	 * Each page's factory, by its file, with the URL it was imported from.
+	 *
+	 * The same URL gives the same module, but asking the loader for it again is
+	 * not free: under the dev resolve hook every `import()` is a synchronous
+	 * round trip to the hooks thread, 5% of the CPU of a page request in
+	 * development. A new stamp is a new URL, so an edit still re-imports.
+	 */
+	readonly #imported = new Map<string, { url: string; factory: PageFactory }>();
 
 	constructor(config: PagesConfig) {
 		// Normalize the root ONCE so the `startsWith(root + sep)` containment
@@ -139,8 +148,12 @@ export class Pages {
 		let urlHref = pathToFileURL(absolute).href;
 		if (isDev) {
 			await registerDevPageHooks(this.root);
-			const stamp = newestMtime(this.root);
+			const stamp = treeStamp(this.root);
 			if (stamp !== null) urlHref = `${urlHref}?v=${stamp}`;
+		}
+		const imported = this.#imported.get(absolute);
+		if (imported !== undefined && imported.url === urlHref) {
+			return imported.factory;
 		}
 		let mod: { default?: unknown };
 		try {
@@ -155,7 +168,9 @@ export class Pages {
 		}
 		// NAMED CAST: the module boundary. Checked to be a function above; what it
 		// takes and returns is the page author's contract.
-		return mod.default as PageFactory;
+		const factory = mod.default as PageFactory;
+		this.#imported.set(absolute, { url: urlHref, factory });
+		return factory;
 	}
 
 	/**

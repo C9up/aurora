@@ -42,7 +42,14 @@
  * this costs one re-import.
  */
 
-import { type Dirent, existsSync, readdirSync, statSync } from "node:fs";
+import {
+	type Dirent,
+	existsSync,
+	type FSWatcher,
+	readdirSync,
+	statSync,
+	watch,
+} from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -54,10 +61,8 @@ import { fileURLToPath } from "node:url";
  * walk of a page tree into a walk of a dependency tree; everything else under a
  * pages root is a page, a template or something one of them imports.
  *
- * Synchronous on purpose. It runs once per page render in dev, on a directory
- * of tens of files, and the alternative — awaiting a tree walk before every
- * import — buys nothing a developer can perceive while making the caller async
- * for a case production never takes.
+ * Synchronous on purpose: it runs on a directory of tens of files, and only
+ * after something in it changed — see {@link treeStamp}.
  */
 export function newestMtime(root: string): number | null {
 	let newest: number | null = null;
@@ -90,6 +95,74 @@ export function newestMtime(root: string): number | null {
 
 	walk(root, 0);
 	return newest;
+}
+
+/** A pages root, and whether it changed since its newest mtime was read. */
+interface WatchedTree {
+	/** Set by the watcher at every change, cleared when the tree is walked. */
+	changed: boolean;
+	stamp: number | null;
+	/** Undefined when the root cannot be watched: it is walked at every call. */
+	watcher: FSWatcher | undefined;
+}
+
+const trees = new Map<string, WatchedTree>();
+
+/**
+ * The page's cache-busting token: {@link newestMtime} of `root`, walked only
+ * when something under it changed since the last walk.
+ *
+ * Walking at every render was 3.5% of the CPU of a page request in
+ * development, to find, almost every time, the same mtime as the render
+ * before. A recursive watcher hears every change under the root and marks the
+ * tree; the next render walks it once.
+ *
+ * The token stays the walked mtime, not a counter the watcher bumps, so it is
+ * the same number a walk at every render gave: the resolve hook and the tests
+ * read it the same way.
+ *
+ * When the root cannot be watched — it does not exist yet, the platform has no
+ * recursive watch, the watcher limit is reached — or the watcher fails later,
+ * every call walks, as before. Slower, never stale.
+ *
+ * A change is seen once its event arrives: a file written and a page requested
+ * in the same turn of the event loop gets the token from before the write. A
+ * person saving and reloading never comes close.
+ */
+export function treeStamp(root: string): number | null {
+	let tree = trees.get(root);
+	if (tree === undefined) {
+		tree = watchTree(root);
+		trees.set(root, tree);
+	}
+	if (tree.watcher === undefined) return newestMtime(root);
+	if (tree.changed) {
+		// Cleared before the walk: an event can only arrive after it, and then
+		// it marks the tree again.
+		tree.changed = false;
+		tree.stamp = newestMtime(root);
+	}
+	return tree.stamp;
+}
+
+function watchTree(root: string): WatchedTree {
+	// Changed from the start, so the first call walks — after the watcher is
+	// up, so that a change in between is not lost.
+	const tree: WatchedTree = { changed: true, stamp: null, watcher: undefined };
+	try {
+		// Not persistent: a dev server that is done must not be kept alive by it.
+		const watcher = watch(root, { recursive: true, persistent: false }, () => {
+			tree.changed = true;
+		});
+		watcher.on("error", () => {
+			watcher.close();
+			tree.watcher = undefined;
+		});
+		tree.watcher = watcher;
+	} catch {
+		// Walked at every call instead.
+	}
+	return tree;
 }
 
 let registered = false;

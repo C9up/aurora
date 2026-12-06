@@ -1,5 +1,5 @@
 /**
- * Dev behaviour — the per-render tree walk, the module resolve hook, page
+ * Dev behaviour — the watched tree walk, the module resolve hook, page
  * assets served `no-cache`, the dev warnings — only when the environment
  * positively says development or test. An unset `NODE_ENV` (a bare
  * `node bin/server.js`, a container that never sets it) or a spelling such as
@@ -17,7 +17,7 @@ vi.mock("../../src/devPageReload.js", async (importOriginal) => {
 	const actual: Record<string, unknown> = await importOriginal();
 	return {
 		...actual,
-		newestMtime: () => {
+		treeStamp: () => {
 			calls.walk++;
 			return null;
 		},

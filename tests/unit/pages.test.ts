@@ -1,6 +1,6 @@
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { html, renderToString } from "../../src/index.js";
 import { Pages, pageImportError } from "../../src/server.js";
 
@@ -116,10 +116,12 @@ describe("aurora > Pages > hot-reload (dev only)", () => {
 			const future = new Date(Date.now() + 5000);
 			utimesSync(file, future, future);
 
-			const v2 = await (await pages.resolve("Counter"))({});
-
+			// The change is seen once the watcher's event arrives, which is after
+			// this turn of the event loop — see `treeStamp`.
+			await vi.waitFor(async () => {
+				expect(await (await pages.resolve("Counter"))({})).toBe("B");
+			});
 			expect(v1).toBe("A");
-			expect(v2).toBe("B");
 		} finally {
 			process.env.NODE_ENV = prev;
 			cleanup();
@@ -149,6 +151,80 @@ describe("aurora > Pages > hot-reload (dev only)", () => {
 		} finally {
 			process.env.NODE_ENV = prev;
 			cleanup();
+		}
+	});
+
+	it("hands back the factory it imported while nothing changed, without asking the loader again", async () => {
+		const { writeFileSync } = await import("node:fs");
+		const { join } = await import("node:path");
+		const { root, cleanup } = await setupHotReloadTmp("same");
+		const prev = process.env.NODE_ENV;
+		process.env.NODE_ENV = "development";
+		try {
+			writeFileSync(join(root, "Same.js"), "export default () => 'A';\n");
+			const pages = new Pages({ root, extension: ".js" });
+			const first = await pages.resolve("Same");
+			// Each `import()` under the dev resolve hook was a synchronous round trip
+			// to the hooks thread, at every render.
+			expect(await pages.resolve("Same")).toBe(first);
+			expect(await pages.resolve("Same")).toBe(first);
+		} finally {
+			process.env.NODE_ENV = prev;
+			cleanup();
+		}
+	});
+});
+
+describe("aurora > Pages > the pages tree's token", () => {
+	it("walks the tree once, then again only after the watcher heard a change", async () => {
+		const { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } =
+			await import("node:fs");
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const { treeStamp } = await import("../../src/devPageReload.js");
+
+		const root = mkdtempSync(join(tmpdir(), "aurora-stamp-"));
+		try {
+			const file = join(root, "Page.js");
+			writeFileSync(file, "export default () => null\n");
+			const before = treeStamp(root);
+			expect(before).not.toBeNull();
+
+			const future = new Date(Date.now() + 60_000);
+			writeFileSync(join(root, "Layout.js"), "export const a = 1\n");
+			utimesSync(join(root, "Layout.js"), future, future);
+			// Same turn of the event loop: no event yet, so no walk — a walk would
+			// have found the new file. This is the cost the watcher removes from
+			// every render.
+			expect(treeStamp(root)).toBe(before);
+
+			const written = statSync(join(root, "Layout.js")).mtimeMs;
+			await vi.waitFor(() => {
+				expect(treeStamp(root)).toBe(written);
+			});
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("walks at every call when the root cannot be watched", async () => {
+		const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import(
+			"node:fs"
+		);
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const { treeStamp } = await import("../../src/devPageReload.js");
+
+		const parent = mkdtempSync(join(tmpdir(), "aurora-unwatched-"));
+		try {
+			// Not there yet, so nothing to watch: slower, never stale.
+			const root = join(parent, "pages");
+			expect(treeStamp(root)).toBeNull();
+			mkdirSync(root);
+			writeFileSync(join(root, "Page.js"), "export default () => null\n");
+			expect(treeStamp(root)).not.toBeNull();
+		} finally {
+			rmSync(parent, { recursive: true, force: true });
 		}
 	});
 });

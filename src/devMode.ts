@@ -1,7 +1,7 @@
 import { normalizeNodeEnv } from "./vendor/nodeEnv.js";
 
 /**
- * Whether aurora runs its development behaviour: the per-render walk of the
+ * Whether aurora runs its development behaviour: the watch and the walk of the
  * pages tree and the module resolve hook that reload edited pages, page assets
  * served `no-cache`, and the dev warnings.
  *
