@@ -14,6 +14,7 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { bindTemplateContext } from "../../src/component.js";
 import {
 	component,
 	createContext,
@@ -109,5 +110,29 @@ describe("context > parts built inside an accessor", () => {
 		expect(() =>
 			render(html`<ul>${() => MenuItem({ label: "x" })}</ul>`, host),
 		).toThrowError(/No value provided for context "Menu"/);
+	});
+});
+
+describe("context > a function bound to its template", () => {
+	// A renderer (orbit's) binds every function of a template written under a
+	// provider, its handlers included: a bound handler dropped its event.
+	it("keeps the arguments it is called with, and the provider in reach", () => {
+		let bound: unknown;
+		const seen: unknown[] = [];
+		const handler = (...args: unknown[]) =>
+			seen.push([inject(MenuContext), ...args]);
+		const Panel = component((props: { children: () => unknown }) => {
+			provide(MenuContext, "panel");
+			return html`<div>${props.children()}</div>`;
+		});
+		const Row = component(() => {
+			const result = html`<p @click=${handler}>row</p>`;
+			bound = bindTemplateContext(result, handler);
+			return result;
+		});
+		renderToString(Panel({ children: () => Row({}) }));
+		if (typeof bound !== "function") throw new Error("not bound");
+		Reflect.apply(bound, undefined, [{ type: "click", pageX: 3 }, 2]);
+		expect(seen).toEqual([["panel", { type: "click", pageX: 3 }, 2]]);
 	});
 });

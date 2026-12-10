@@ -169,7 +169,8 @@ function runUnder<T>(provider: ComponentContext, fn: () => T): T {
 /**
  * @internal A slot value bound to the template it came from: a plain function
  * comes back wrapped so every call — the first and each re-run — happens in
- * that template's context. Anything else comes back as it was.
+ * that template's context, with the arguments it was called with (a handler
+ * keeps its event). Anything else comes back as it was.
  */
 export function bindTemplateContext(
 	result: TemplateResult,
@@ -180,8 +181,8 @@ export function bindTemplateContext(
 	// A keyed list captured its context when it was written, and the renderer
 	// knows it by its brand — wrapping it would hide that.
 	if (readEach(value) !== undefined) return value;
-	return (): unknown =>
-		runInTemplateContext(result, () => Reflect.apply(value, undefined, []));
+	return (...args: unknown[]): unknown =>
+		runInTemplateContext(result, () => Reflect.apply(value, undefined, args));
 }
 
 function activeContext(): ComponentContext {
