@@ -201,7 +201,13 @@ export function mount(
 	queue: MountQueue,
 ): Mounted {
 	const tpl = getTemplate(result.strings);
-	const fragment = tpl.element.content.cloneNode(true);
+	// Imported, not cloned: a clone belongs to the template's inert document,
+	// whose timeline never runs, and an animation a `motion=${…}` starts before
+	// the element is in the page was lost when the page adopted it.
+	const fragment = tpl.element.ownerDocument.importNode(
+		tpl.element.content,
+		true,
+	);
 	if (!isFragmentNode(fragment)) {
 		throw new E_AURORA_INTERNAL([
 			"render: cloning a template's content did not give a fragment",
