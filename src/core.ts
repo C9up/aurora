@@ -45,6 +45,8 @@ export type {
 	FormValidate,
 } from "./form.js";
 export { form } from "./form.js";
+/** What `@longpress`, `@pan` and `@swipe` hand their handler, in the browser as on the phone. */
+export type { GestureEvent, GestureName } from "./gestures.js";
 export { html, isTemplateResult } from "./html.js";
 export { uid, withIdScope } from "./id.js";
 /** Motion values: animated numbers bound with `motion=${…}` and `scroll-y=${…}`, on every host. */

@@ -23,6 +23,7 @@
 import { getTemplate } from "./compile.js";
 import { bindTemplateContext, readComponentLifecycle } from "./component.js";
 import { type EachList, readEach } from "./each.js";
+import { bindGesture, isGestureName, withLocation } from "./gestures.js";
 import { beginHydration, endHydration } from "./hydrationSignal.js";
 import { withIdScope } from "./id.js";
 import {
@@ -1221,8 +1222,21 @@ function hydrateEventSlot(
 	cleanups: Disposer[],
 ): void {
 	if (typeof value !== "function") return;
+	// `@longpress`, `@pan`, `@swipe`: recognized from pointer events, as orbit
+	// recognizes them on the phone.
+	if (isGestureName(slot.event)) {
+		cleanups.push(
+			bindGesture(el, slot.event, (event) => {
+				Reflect.apply(value, el, [event]);
+			}),
+		);
+		return;
+	}
+	const click = slot.event === "click";
 	// Called as the DOM calls a listener: `this` is the element it is bound to.
 	const handler = (event: Event): void => {
+		// Where the click is in the element, as orbit's handlers read it.
+		if (click) withLocation(event, el);
 		Reflect.apply(value, event.currentTarget, [event]);
 	};
 	el.addEventListener(slot.event, handler);
