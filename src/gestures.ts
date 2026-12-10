@@ -207,12 +207,7 @@ function recognize(el: Element): Recognizer {
 		const active = recognizer.active;
 		if (!active) return;
 		const now = { t: event.timeStamp, x: event.clientX, y: event.clientY };
-		active.samples.push(now);
-		while (
-			active.samples.length > 2 &&
-			now.t - (active.samples[0]?.t ?? now.t) > VELOCITY_WINDOW_MS
-		)
-			active.samples.shift();
+		record(active.samples, now);
 		const dx = now.x - active.start.x;
 		const dy = now.y - active.start.y;
 		if (active.state === "pending" && Math.hypot(dx, dy) > SLOP) {
@@ -239,7 +234,7 @@ function recognize(el: Element): Recognizer {
 		active.stop();
 		if (active.state !== "panning") return;
 		const now = { t: event.timeStamp, x: event.clientX, y: event.clientY };
-		active.samples.push(now);
+		record(active.samples, now);
 		const dx = now.x - active.start.x;
 		const dy = now.y - active.start.y;
 		const [vx, vy] = velocity(active.samples);
@@ -278,6 +273,19 @@ function recognize(el: Element): Recognizer {
 
 	el.addEventListener("pointerdown", onDown);
 	return recognizer;
+}
+
+/**
+ * Add a sample, keeping only the last `VELOCITY_WINDOW_MS` of them (at least
+ * two): the velocity is taken over what is left.
+ */
+function record(samples: Sample[], now: Sample): void {
+	samples.push(now);
+	while (
+		samples.length > 2 &&
+		now.t - (samples[0]?.t ?? now.t) > VELOCITY_WINDOW_MS
+	)
+		samples.shift();
 }
 
 function velocity(samples: readonly Sample[]): [number, number] {

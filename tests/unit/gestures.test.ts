@@ -136,6 +136,22 @@ describe("gestures in the browser", () => {
 		expect(seen.map((e) => e.type)).toEqual(["pan", "pan", "pan"]);
 	});
 
+	it("takes the release velocity over the last 100 ms only", () => {
+		// 40 px in the last 50 ms (800 px/s), but 40 px over the whole 110 ms
+		// (364 px/s): the press at 0 ms is out of the window at the release.
+		const { el, seen } = box(all);
+		pointer(el, "pointerdown", 0, 0);
+		vi.advanceTimersByTime(60);
+		pointer(el, "pointermove", 0, 0);
+		vi.advanceTimersByTime(40);
+		pointer(el, "pointermove", 30, 0);
+		vi.advanceTimersByTime(10);
+		pointer(el, "pointerup", 40, 0);
+		expect(seen.map((e) => e.type)).toEqual(["pan", "pan", "swipe"]);
+		expect(seen[1]?.vx).toBeCloseTo(800);
+		expect(seen[2]).toMatchObject({ direction: "right" });
+	});
+
 	it("long-presses after 500 ms held, and the release fires no click", () => {
 		const { el, seen } = box(all);
 		pointer(el, "pointerdown", 50, 60);
