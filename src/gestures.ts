@@ -102,13 +102,23 @@ export function bindGesture(
 	};
 }
 
-/** `locationX`, `locationY` on a DOM click: where it is in the element that listens. */
+/** The clicks given a location here, so each listener may set its own. */
+const located = new WeakSet<Event>();
+
+/**
+ * `locationX`, `locationY` on a DOM click: where it is in the element that
+ * listens. Set again for each listener as the click bubbles, so a parent's
+ * listener reads its own element's frame, not the child's. A location the
+ * event already carries (not set here) is left as it is.
+ */
 export function withLocation(event: Event, el: Element): void {
-	if (!(event instanceof MouseEvent) || "locationX" in event) return;
+	if (!(event instanceof MouseEvent)) return;
+	if ("locationX" in event && !located.has(event)) return;
 	const box = el.getBoundingClientRect();
+	located.add(event);
 	Object.defineProperties(event, {
-		locationX: { value: event.clientX - box.left },
-		locationY: { value: event.clientY - box.top },
+		locationX: { value: event.clientX - box.left, configurable: true },
+		locationY: { value: event.clientY - box.top, configurable: true },
 	});
 }
 

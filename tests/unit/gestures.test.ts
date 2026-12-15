@@ -5,7 +5,13 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { html, render } from "../../src/index.js";
+import {
+	component,
+	html,
+	hydrate,
+	render,
+	renderToString,
+} from "../../src/index.js";
 
 type Seen = { [key: string]: unknown };
 
@@ -262,5 +268,78 @@ describe("gestures in the browser", () => {
 		expect(own.el.style.touchAction).toBe("pan-x");
 		dispose();
 		expect(el.style.touchAction).toBe("");
+	});
+
+	describe("a click that bubbles", () => {
+		/** A button at left 30 in a div at left 10, both listening to clicks. */
+		const nested = (seen: Seen[]) => {
+			const record = (where: string) => (event: MouseEvent) => {
+				seen.push({
+					where,
+					locationX: Reflect.get(event, "locationX"),
+					locationY: Reflect.get(event, "locationY"),
+				});
+			};
+			return html`<div data-outer @click=${record("outer")}><button data-inner @click=${record("inner")}>go</button></div>`;
+		};
+
+		function clickIn(host: Element, seen: Seen[]): MouseEvent {
+			const outer = host.querySelector("[data-outer]");
+			const inner = host.querySelector("[data-inner]");
+			if (outer === null || inner === null) throw new Error("no boxes");
+			outer.getBoundingClientRect = () => new DOMRect(10, 5, 200, 100);
+			inner.getBoundingClientRect = () => new DOMRect(30, 20, 50, 20);
+			const event = new MouseEvent("click", {
+				bubbles: true,
+				clientX: 40,
+				clientY: 25,
+			});
+			inner.dispatchEvent(event);
+			expect(seen).toEqual([
+				{ where: "inner", locationX: 10, locationY: 5 },
+				{ where: "outer", locationX: 30, locationY: 20 },
+			]);
+			return event;
+		}
+
+		it("gives each rendered listener where it is in its own element", () => {
+			const seen: Seen[] = [];
+			const host = document.createElement("div");
+			document.body.append(host);
+			render(nested(seen), host);
+			const event = clickIn(host, seen);
+			// Still the DOM's event, propagated as usual.
+			expect(event.eventPhase).toBe(Event.NONE);
+			expect(event.cancelBubble).toBe(false);
+		});
+
+		it("gives each hydrated listener where it is in its own element", () => {
+			const seen: Seen[] = [];
+			const host = document.createElement("div");
+			document.body.append(host);
+			const Nested = component(() => nested(seen));
+			host.innerHTML = renderToString(Nested());
+			hydrate(host, Nested);
+			clickIn(host, seen);
+		});
+
+		it("leaves a location the event already carries", () => {
+			const seen: Seen[] = [];
+			const host = document.createElement("div");
+			document.body.append(host);
+			render(nested(seen), host);
+			const inner = host.querySelector("[data-inner]");
+			if (inner === null) throw new Error("no button");
+			const event = new MouseEvent("click", { bubbles: true });
+			Object.defineProperties(event, {
+				locationX: { value: 7 },
+				locationY: { value: 8 },
+			});
+			inner.dispatchEvent(event);
+			expect(seen).toEqual([
+				{ where: "inner", locationX: 7, locationY: 8 },
+				{ where: "outer", locationX: 7, locationY: 8 },
+			]);
+		});
 	});
 });
