@@ -4,6 +4,9 @@
  * phone's browser does.
  */
 
+// The Playwright provider types cdp()'s send(); vitest.browser.config.ts,
+// which loads them for the run, is outside the typecheck.
+import type {} from "@vitest/browser-playwright";
 import { afterEach, describe, expect, it } from "vitest";
 import { cdp } from "vitest/browser";
 import { html, render } from "../../src/index.js";
@@ -21,7 +24,11 @@ function onPage(x: number, y: number): { x: number; y: number } {
 	return { x: box.left + x * scale, y: box.top + y * scale };
 }
 
-async function touch(type: string, x = 0, y = 0): Promise<void> {
+async function touch(
+	type: "touchStart" | "touchMove" | "touchEnd",
+	x = 0,
+	y = 0,
+): Promise<void> {
 	await cdp().send("Input.dispatchTouchEvent", {
 		type,
 		touchPoints: type === "touchEnd" ? [] : [onPage(x, y)],
