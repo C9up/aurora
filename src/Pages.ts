@@ -157,9 +157,7 @@ export class Pages {
 		}
 		let mod: { default?: unknown };
 		try {
-			// NAMED CAST: a dynamic import is typed `any`; this claims no more
-			// than that the module may have a default export.
-			mod = (await import(urlHref)) as { default?: unknown };
+			mod = await import(urlHref);
 		} catch (err) {
 			throw pageImportError(name, absolute, err, isDev);
 		}
