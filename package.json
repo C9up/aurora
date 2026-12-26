@@ -4,6 +4,10 @@
   "description": "Aurora — reactive UI runtime for the Ream framework. Tagged-template DOM, signal-based state, isomorphic SSR + hydration, zero build step.",
   "license": "MIT",
   "type": "module",
+  "sideEffects": [
+    "./src/server/renderPage.ts",
+    "./dist/server/renderPage.js"
+  ],
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "exports": {
