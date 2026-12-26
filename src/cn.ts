@@ -644,6 +644,24 @@ const RULES: GroupRule[] = [
 		],
 	},
 	{
+		id: "border-w-s",
+		pre: [
+			[
+				"border-s",
+				(r) => r === "" || isInteger(r) || r === "px" || isArbitrary(r),
+			],
+		],
+	},
+	{
+		id: "border-w-e",
+		pre: [
+			[
+				"border-e",
+				(r) => r === "" || isInteger(r) || r === "px" || isArbitrary(r),
+			],
+		],
+	},
+	{
 		id: "border-w",
 		eq: ["border"],
 		pre: [["border", (r) => isInteger(r) || r === "px" || isArbitrary(r)]],
@@ -654,6 +672,8 @@ const RULES: GroupRule[] = [
 	{ id: "border-color-r", pre: [["border-r", any]] },
 	{ id: "border-color-b", pre: [["border-b", any]] },
 	{ id: "border-color-l", pre: [["border-l", any]] },
+	{ id: "border-color-s", pre: [["border-s", any]] },
+	{ id: "border-color-e", pre: [["border-e", any]] },
 	{ id: "border-color", pre: [["border", any]] },
 	{ id: "divide-x-reverse", eq: ["divide-x-reverse"] },
 	{ id: "divide-y-reverse", eq: ["divide-y-reverse"] },
@@ -689,8 +709,10 @@ const RULES: GroupRule[] = [
 	{
 		id: "ring-w",
 		eq: ["ring"],
-		pre: [["ring", (r) => isInteger(r) || r === "inset" || isArbitrary(r)]],
+		pre: [["ring", (r) => isInteger(r) || isArbitrary(r)]],
 	},
+	// Where the ring is drawn, next to its width and not instead of it.
+	{ id: "ring-inset", eq: ["ring-inset"] },
 	{
 		id: "ring-offset-w",
 		pre: [["ring-offset", (r) => isInteger(r) || isArbitrary(r)]],
@@ -954,8 +976,10 @@ const CONFLICTS: Record<string, string[]> = {
 		"border-w-r",
 		"border-w-b",
 		"border-w-l",
+		"border-w-s",
+		"border-w-e",
 	],
-	"border-w-x": ["border-w-l", "border-w-r"],
+	"border-w-x": ["border-w-l", "border-w-r", "border-w-s", "border-w-e"],
 	"border-w-y": ["border-w-t", "border-w-b"],
 	"border-color": [
 		"border-color-x",
@@ -964,8 +988,15 @@ const CONFLICTS: Record<string, string[]> = {
 		"border-color-r",
 		"border-color-b",
 		"border-color-l",
+		"border-color-s",
+		"border-color-e",
 	],
-	"border-color-x": ["border-color-l", "border-color-r"],
+	"border-color-x": [
+		"border-color-l",
+		"border-color-r",
+		"border-color-s",
+		"border-color-e",
+	],
 	"border-color-y": ["border-color-t", "border-color-b"],
 	"border-spacing": ["border-spacing-x", "border-spacing-y"],
 	scale: ["scale-x", "scale-y", "scale-z"],

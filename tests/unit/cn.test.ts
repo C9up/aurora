@@ -256,6 +256,29 @@ describe("aurora > cn", () => {
 		);
 	});
 
+	it("keeps ring-inset next to a ring width", () => {
+		expect(twMerge("ring-2 ring-inset")).toBe("ring-2 ring-inset");
+		expect(twMerge("ring-inset ring-2 ring-4")).toBe("ring-inset ring-4");
+		expect(twMerge("ring-inset ring-inset")).toBe("ring-inset");
+	});
+
+	it("tells the width of a logical border side from its color", () => {
+		expect(twMerge("border-s-2 border-primary")).toBe(
+			"border-s-2 border-primary",
+		);
+		expect(twMerge("border-e-4 border-red-500")).toBe(
+			"border-e-4 border-red-500",
+		);
+		expect(twMerge("border-s border-s-red-500")).toBe(
+			"border-s border-s-red-500",
+		);
+		expect(twMerge("border-s-2 border-s-4")).toBe("border-s-4");
+		expect(twMerge("border-s-red-500 border-e-2 border-x-blue-500")).toBe(
+			"border-e-2 border-x-blue-500",
+		);
+		expect(twMerge("border-s-2 border-e-2 border-4")).toBe("border-4");
+	});
+
 	it("returns an empty string for no/empty input", () => {
 		expect(cn()).toBe("");
 		expect(cn(false, null, undefined, "")).toBe("");
