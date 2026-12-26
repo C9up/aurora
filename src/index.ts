@@ -51,7 +51,14 @@ export {
 	WebStorage,
 	windowSize,
 } from "./browser.js";
-export { type ClassValue, clsx, cn, twMerge } from "./cn.js";
+export {
+	type ClassValue,
+	clsx,
+	cn,
+	extendTheme,
+	type ThemeScale,
+	twMerge,
+} from "./cn.js";
 export type { Command } from "./command.js";
 export { command } from "./command.js";
 export {

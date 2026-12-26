@@ -72,16 +72,31 @@ const LENGTH_UNIT =
 	/^-?\d+(\.\d+)?(px|r?em|%|vh|vw|vmin|vmax|cm|mm|in|pt|pc|ex|ch|fr|deg|rad|grad|turn|s|ms|q)$/;
 const TSHIRT = /^(\d+xs|xs|sm|md|lg|xl|\d+xl)$/;
 
-const isArbitrary = (s: string): boolean => /^\[.+\]$/.test(s);
+/** Labels saying a `(label:--var)` value is a length, not a color. */
+const LENGTH_VARIABLE = /^\((length|size|percentage|number|line-width):--.+\)$/;
+/** Any `(--var)` shorthand, whatever its label. */
+const isVariable = (s: string): boolean => /^\(.+\)$/.test(s);
+/**
+ * A bracketed value, or a variable labelled as a length. A bare `(--var)` is
+ * left out: where a prefix takes a length or a color (`text`, `border`,
+ * `ring`…), Tailwind reads it as the color.
+ */
+const isArbitrary = (s: string): boolean =>
+	/^\[.+\]$/.test(s) || LENGTH_VARIABLE.test(s);
+/** A `[…]` or `(--var)` shadow, unless the variable is labelled a color. */
+const isArbitraryShadow = (s: string): boolean =>
+	isArbitrary(s) || (isVariable(s) && !s.startsWith("(color:"));
 /** Arbitrary value tagged as a length/size, e.g. `[12px]`, `[length:…]`, `[3.2rem]`. */
 const isArbitraryLength = (s: string): boolean =>
 	/^\[(length|size|percentage):/.test(s) ||
+	LENGTH_VARIABLE.test(s) ||
 	/^\[-?\d+(\.\d+)?(px|r?em|%|vh|vw|vmin|vmax|cm|mm|in|pt|pc|ex|ch|fr)\]$/.test(
 		s,
 	);
 const isNumber = (s: string): boolean => NUMBER.test(s);
 const isInteger = (s: string): boolean => /^\d+$/.test(s);
-const isLength = (s: string): boolean =>
+/** A size where a color is also possible, so a bare `(--var)` does not count. */
+const isLengthNotColor = (s: string): boolean =>
 	s === "px" ||
 	s === "full" ||
 	s === "auto" ||
@@ -89,8 +104,53 @@ const isLength = (s: string): boolean =>
 	FRACTION.test(s) ||
 	LENGTH_UNIT.test(s) ||
 	isArbitrary(s);
+const isLength = (s: string): boolean => isLengthNotColor(s) || isVariable(s);
 const isTshirt = (s: string): boolean => TSHIRT.test(s);
 const any = (): boolean => true;
+
+/** The theme scales whose names `cn` cannot tell from a color name. */
+export type ThemeScale =
+	| "text"
+	| "shadow"
+	| "inset-shadow"
+	| "drop-shadow"
+	| "text-shadow";
+
+const themeNames = new Map<ThemeScale, Set<string>>();
+
+const isThemeName = (scale: ThemeScale, name: string): boolean =>
+	themeNames.get(scale)?.has(name) === true;
+
+/**
+ * Tell `cn` the names your `@theme` adds to a scale.
+ *
+ * `shadow-card` may be a shadow (`--shadow-card`) or a shadow color
+ * (`--color-card`): nothing in the class says which, and it is read as a color
+ * until its name is registered here. Call it once, before the first render, on
+ * the server and in the browser. Radius names need no registration.
+ *
+ *   extendTheme({ shadow: ['card'], text: ['title'] })
+ *   cn('shadow-sm', 'shadow-card')    // → 'shadow-card'
+ */
+export function extendTheme(
+	names: Partial<Record<ThemeScale, readonly string[]>>,
+): void {
+	const scales: ThemeScale[] = [
+		"text",
+		"shadow",
+		"inset-shadow",
+		"drop-shadow",
+		"text-shadow",
+	];
+	for (const scale of scales) {
+		const known = themeNames.get(scale) ?? new Set<string>();
+		for (const name of names[scale] ?? []) known.add(name);
+		themeNames.set(scale, known);
+	}
+	// What was merged before did not know these names.
+	mergedClassLists.clear();
+	parsedClasses.clear();
+}
 
 const WEIGHTS = [
 	"thin",
@@ -284,7 +344,10 @@ const RULES: GroupRule[] = [
 	{ id: "justify-items", pre: [["justify-items", any]] },
 	{ id: "justify-self", pre: [["justify-self", any]] },
 	{ id: "justify-content", pre: [["justify", any]] },
-	{ id: "content", pre: [["content", (r) => r === "none" || isArbitrary(r)]] },
+	{
+		id: "content",
+		pre: [["content", (r) => r === "none" || isArbitrary(r) || isVariable(r)]],
+	},
 	{ id: "align-content", pre: [["content", any]] },
 	{ id: "align-items", pre: [["items", any]] },
 	{ id: "align-self", pre: [["self", any]] },
@@ -330,7 +393,14 @@ const RULES: GroupRule[] = [
 		id: "text-shadow",
 		eq: ["text-shadow"],
 		pre: [
-			["text-shadow", (r) => isTshirt(r) || r === "none" || isArbitrary(r)],
+			[
+				"text-shadow",
+				(r) =>
+					isTshirt(r) ||
+					r === "none" ||
+					isArbitraryShadow(r) ||
+					isThemeName("text-shadow", r),
+			],
 		],
 	},
 	{ id: "text-shadow-color", pre: [["text-shadow", any]] },
@@ -361,7 +431,11 @@ const RULES: GroupRule[] = [
 			[
 				"text",
 				(r) =>
-					isTshirt(r) || r === "base" || isLength(r) || isArbitraryLength(r),
+					isTshirt(r) ||
+					r === "base" ||
+					isLengthNotColor(r) ||
+					isArbitraryLength(r) ||
+					isThemeName("text", r),
 			],
 		],
 	},
@@ -391,7 +465,10 @@ const RULES: GroupRule[] = [
 	{
 		id: "text-decoration-thickness",
 		pre: [
-			["decoration", (r) => r === "auto" || r === "from-font" || isLength(r)],
+			[
+				"decoration",
+				(r) => r === "auto" || r === "from-font" || isLengthNotColor(r),
+			],
 		],
 	},
 	{ id: "decoration-color", pre: [["decoration", any]] },
@@ -489,12 +566,9 @@ const RULES: GroupRule[] = [
 	{
 		id: "rounded",
 		eq: ["rounded"],
-		pre: [
-			[
-				"rounded",
-				(r) => isTshirt(r) || r === "none" || r === "full" || isArbitrary(r),
-			],
-		],
+		// The corners and sides are matched above, so what is left is a radius:
+		// a size, a value, or a name of the app's own theme.
+		pre: [["rounded", any]],
 	},
 	{ id: "border-collapse", eq: ["border-collapse", "border-separate"] },
 	{ id: "border-spacing-x", pre: [["border-spacing-x", any]] },
@@ -631,7 +705,12 @@ const RULES: GroupRule[] = [
 		pre: [
 			[
 				"shadow",
-				(r) => isTshirt(r) || r === "none" || r === "inner" || isArbitrary(r),
+				(r) =>
+					isTshirt(r) ||
+					r === "none" ||
+					r === "inner" ||
+					isArbitraryShadow(r) ||
+					isThemeName("shadow", r),
 			],
 		],
 	},
@@ -640,7 +719,14 @@ const RULES: GroupRule[] = [
 		id: "inset-shadow",
 		eq: ["inset-shadow"],
 		pre: [
-			["inset-shadow", (r) => isTshirt(r) || r === "none" || isArbitrary(r)],
+			[
+				"inset-shadow",
+				(r) =>
+					isTshirt(r) ||
+					r === "none" ||
+					isArbitraryShadow(r) ||
+					isThemeName("inset-shadow", r),
+			],
 		],
 	},
 	{ id: "inset-shadow-color", pre: [["inset-shadow", any]] },
@@ -656,7 +742,14 @@ const RULES: GroupRule[] = [
 		id: "drop-shadow",
 		eq: ["drop-shadow"],
 		pre: [
-			["drop-shadow", (r) => isTshirt(r) || r === "none" || isArbitrary(r)],
+			[
+				"drop-shadow",
+				(r) =>
+					isTshirt(r) ||
+					r === "none" ||
+					isArbitraryShadow(r) ||
+					isThemeName("drop-shadow", r),
+			],
 		],
 	},
 	{ id: "drop-shadow-color", pre: [["drop-shadow", any]] },
@@ -803,7 +896,7 @@ const RULES: GroupRule[] = [
 
 /** flex shorthand can take a fraction (`flex-1/2`) or an arbitrary value. */
 function isFractionOrArbitrary(s: string): boolean {
-	return FRACTION.test(s) || isArbitrary(s);
+	return FRACTION.test(s) || isArbitrary(s) || isVariable(s);
 }
 
 /**
@@ -890,14 +983,14 @@ interface Parsed {
 	groupId: string | null;
 }
 
-/** Split on a separator char at BRACKET DEPTH 0 (so `[&:hover]` / `[x:y]` stay intact). */
+/** Split on a separator outside brackets and parentheses, so `[&:hover]` and `(length:--x)` stay intact. */
 function splitTopLevel(s: string, sep: string): string[] {
 	const parts: string[] = [];
 	let depth = 0;
 	let buf = "";
 	for (const ch of s) {
-		if (ch === "[") depth++;
-		else if (ch === "]") depth = depth > 0 ? depth - 1 : 0;
+		if (ch === "[" || ch === "(") depth++;
+		else if (ch === "]" || ch === ")") depth = depth > 0 ? depth - 1 : 0;
 		if (ch === sep && depth === 0) {
 			parts.push(buf);
 			buf = "";
@@ -984,6 +1077,10 @@ class RecentlyUsed<V> {
 			const oldest = this.#entries.keys().next();
 			if (oldest.done !== true) this.#entries.delete(oldest.value);
 		}
+	}
+
+	clear(): void {
+		this.#entries.clear();
 	}
 
 	get size(): number {
