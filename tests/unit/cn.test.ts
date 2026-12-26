@@ -285,6 +285,50 @@ describe("aurora > cn", () => {
 	});
 });
 
+describe("aurora > twMerge — Tailwind v4 variables, `w-(--x)`", () => {
+	it.each([
+		["w-(--image-width) size-10", "size-10"],
+		["w-(--image-width) w-10", "w-10"],
+		["w-10 w-(--image-width)", "w-(--image-width)"],
+		["h-4 h-(--row)", "h-(--row)"],
+		["px-(--gap) p-2", "p-2"],
+		["-mt-(--gap) mt-2", "mt-2"],
+		["gap-2 gap-(--gap)", "gap-(--gap)"],
+		["md:w-(--a) md:w-4 w-(--a)", "md:w-4 w-(--a)"],
+		["rounded-(--radius) rounded-md", "rounded-md"],
+	])("the later one wins in %s", (input, merged) => {
+		expect(twMerge(input)).toBe(merged);
+	});
+
+	it("reads a variable as a color where Tailwind does", () => {
+		expect(twMerge("text-red-500 text-sm text-(--ink)")).toBe(
+			"text-sm text-(--ink)",
+		);
+		expect(twMerge("border-2 border-red-500 border-(--line)")).toBe(
+			"border-2 border-(--line)",
+		);
+	});
+
+	it("keeps a background color beside an image, a size or a position", () => {
+		const input =
+			"bg-red-500 bg-(image:--hero) bg-(length:--size) bg-(position:--at)";
+		expect(twMerge(input)).toBe(input);
+		expect(twMerge("bg-red-500 bg-(color:--brand)")).toBe("bg-(color:--brand)");
+		expect(twMerge("font-sans font-(weight:--strong)")).toBe(
+			"font-sans font-(weight:--strong)",
+		);
+	});
+
+	it("reads a variable tagged as a length as a size", () => {
+		expect(twMerge("text-sm text-red-500 text-(length:--size)")).toBe(
+			"text-red-500 text-(length:--size)",
+		);
+		expect(twMerge("border-2 border-red-500 border-(length:--width)")).toBe(
+			"border-red-500 border-(length:--width)",
+		);
+	});
+});
+
 describe("aurora > twMerge — merges a class string once", () => {
 	/**
 	 * Merging walks the rule table for every class, and a server renders the

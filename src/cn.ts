@@ -76,6 +76,11 @@ const TSHIRT = /^(\d+xs|xs|sm|md|lg|xl|\d+xl)$/;
 const LENGTH_VARIABLE = /^\((length|size|percentage|number|line-width):--.+\)$/;
 /** Any `(--var)` shorthand, whatever its label. */
 const isVariable = (s: string): boolean => /^\(.+\)$/.test(s);
+/** A `(label:--var)` shorthand labelled as one of `labels`. */
+const isVariableOf =
+	(...labels: string[]) =>
+	(s: string): boolean =>
+		labels.some((label) => s.startsWith(`(${label}:--`)) && s.endsWith(")");
 /**
  * A bracketed value, or a variable labelled as a length. A bare `(--var)` is
  * left out: where a prefix takes a length or a color (`text`, `border`,
@@ -386,7 +391,10 @@ const RULES: GroupRule[] = [
 	{ id: "font-stretch", pre: [["font-stretch", any]] },
 	{
 		id: "font-weight",
-		pre: [["font", (r) => WEIGHTS.includes(r) || isNumber(r)]],
+		pre: [
+			["font", (r) => WEIGHTS.includes(r) || isNumber(r)],
+			["font", isVariableOf("weight", "number")],
+		],
 	},
 	{ id: "font-family", pre: [["font", any]] },
 	{
@@ -513,6 +521,7 @@ const RULES: GroupRule[] = [
 						"top",
 					].includes(r),
 			],
+			["bg", isVariableOf("position", "percentage")],
 		],
 	},
 	{
@@ -526,7 +535,10 @@ const RULES: GroupRule[] = [
 	},
 	{
 		id: "bg-size",
-		pre: [["bg", (r) => ["auto", "cover", "contain"].includes(r)]],
+		pre: [
+			["bg", (r) => ["auto", "cover", "contain"].includes(r)],
+			["bg", isVariableOf("length", "size", "bg-size")],
+		],
 	},
 	{
 		id: "bg-image",
@@ -540,6 +552,7 @@ const RULES: GroupRule[] = [
 					r.startsWith("radial") ||
 					r.startsWith("conic"),
 			],
+			["bg", isVariableOf("image", "url")],
 		],
 	},
 	{ id: "bg-blend", pre: [["bg-blend", any]] },
