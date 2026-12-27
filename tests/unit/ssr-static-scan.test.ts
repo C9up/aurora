@@ -29,9 +29,9 @@ describe("aurora > ssr > static text scanned once", () => {
 		const second = renderToString(view("Ada"));
 
 		expect(second).toBe(first);
-		// Only the attribute value is scanned. The template's own markup is not,
-		// nor the text: escaped, it holds no `<` that could move the scanner.
-		expect(consume.mock.calls.map(([chunk]) => chunk)).toEqual(["Ada"]);
+		// Neither the template's own markup nor the values: escaped, none of them
+		// holds a quote or a `<` that could move the scanner.
+		expect(consume).not.toHaveBeenCalled();
 	});
 
 	it("does not scan a nested template again for each template around it", () => {

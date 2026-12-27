@@ -74,6 +74,28 @@ export interface Template {
 	readonly element: HTMLTemplateElement;
 	/** Slot descriptors in source order (same order as the `${...}` values). */
 	readonly slots: readonly Slot[];
+	/** How to reach the slots' nodes in a clone. */
+	readonly walk: Walk;
+}
+
+/**
+ * The way through a clone to every node a slot binds, each step from a node
+ * already reached: paths followed one by one start over from the root for each
+ * slot, and count their way along the same siblings.
+ */
+export interface Walk {
+	/**
+	 * The template's only top-level node, when that is an element. It is then
+	 * cloned by itself, with no fragment around it, and is where the walk starts.
+	 */
+	readonly root: Element | undefined;
+	/**
+	 * Step `n` reaches node `n + 1` (node 0 is where the walk starts): the first
+	 * child of node `s` for `s`, the next sibling of node `s` for `~s`.
+	 */
+	readonly steps: readonly number[];
+	/** Per slot, the number of its node. */
+	readonly targets: readonly number[];
 }
 
 /** Tagged-template return value — what `html\`\`` produces. */

@@ -22,7 +22,7 @@ import { captureContext } from "./component.js";
 import { E_AURORA_INVALID_LAZY } from "./errors.js";
 import { html } from "./html.js";
 import { firstWindow, type LazyList } from "./lazy.js";
-import { type ReadSignal, type Signal, signal } from "./reactive.js";
+import { type ReadSignal, SIGNAL_BRAND, type Signal } from "./reactive.js";
 
 /**
  * What a list is built from: the array itself, or an accessor that returns it.
@@ -197,7 +197,10 @@ function isEachList(value: unknown): value is EachList {
 	);
 }
 
+const CONSTANT: { readonly [SIGNAL_BRAND]: true } = { [SIGNAL_BRAND]: true };
+
 /** An accessor that never changes, for a row rendered once. */
 function constant<T>(value: T): ReadSignal<T> {
-	return signal(value);
+	const read = (): T => value;
+	return Object.assign(read, CONSTANT);
 }

@@ -26,7 +26,12 @@ import {
 } from "./errors.js";
 import { isSignal, setOwner, untrack } from "./reactive.js";
 import { probe } from "./rerenders.js";
-import type { Disposer, EffectCallback, TemplateResult } from "./types.js";
+import {
+	type Disposer,
+	type EffectCallback,
+	TEMPLATE_RESULT_BRAND,
+	type TemplateResult,
+} from "./types.js";
 
 /**
  * Active component context. `onMount` / `onUnmount` push into it so a
@@ -35,7 +40,7 @@ import type { Disposer, EffectCallback, TemplateResult } from "./types.js";
  */
 class ComponentContext {
 	/** Cleanup functions to run at unmount. `onUnmount` pushes here. */
-	readonly cleanups: Disposer[] = [];
+	cleanups: Disposer[] | undefined;
 	/**
 	 * The disposers of the effects and memos setup created. Kept apart from
 	 * `cleanups` because the server runs these and nothing else: it ends what a
@@ -43,9 +48,9 @@ class ComponentContext {
 	 */
 	readonly owned: Disposer[] = [];
 	/** Mount hooks queued via `onMount` — flushed after setup returns. */
-	readonly mountHooks: Array<EffectCallback> = [];
-	/** Values this component provided, by context key. Empty for most. */
-	readonly provided = new Map<symbol, unknown>();
+	mountHooks: Array<EffectCallback> | undefined;
+	/** Values this component provided, by context key. Most provide none. */
+	provided: Map<symbol, unknown> | undefined;
 
 	/**
 	 * @param above The nearest component above this one that provided
@@ -90,7 +95,7 @@ function nearestProvider(): ComponentContext | undefined {
 			? contextStack[contextStack.length - 1]
 			: undefined;
 	if (top === undefined) return ambient;
-	return top.provided.size > 0 ? top : top.above;
+	return top.provided !== undefined ? top : top.above;
 }
 
 /**
@@ -104,16 +109,17 @@ const TEMPLATE_PROVIDER: unique symbol = Symbol("aurora:template-provider");
 function templateProvider(
 	result: TemplateResult,
 ): ComponentContext | undefined {
-	const provider: unknown = Reflect.get(result, TEMPLATE_PROVIDER);
+	const carrier: Carrier = result;
+	const provider = carrier[TEMPLATE_PROVIDER];
 	return provider instanceof ComponentContext ? provider : undefined;
 }
 
 /**
- * @internal Called by `html`: record the nearest provider, when the template
+ * Record the nearest provider, when the template
  * holds a function the renderer will call later. Nothing is kept under no
  * provider, nor for a template with no function in it.
  */
-export function rememberContext(
+function rememberContext(
 	result: TemplateResult,
 	values: readonly unknown[],
 ): void {
@@ -121,7 +127,8 @@ export function rememberContext(
 	if (provider === undefined) return;
 	for (const value of values) {
 		if (typeof value === "function") {
-			Reflect.set(result, TEMPLATE_PROVIDER, provider);
+			const carrier: Carrier = result;
+			carrier[TEMPLATE_PROVIDER] = provider;
 			return;
 		}
 	}
@@ -296,7 +303,9 @@ export function createContext<T>(name: string, ...rest: [T] | []): Context<T> {
  * Returns the value, so the provider can keep using it in one statement.
  */
 export function provide<T>(context: Context<T>, value: T): T {
-	activeContext().provided.set(context.key, value);
+	const ctx = activeContext();
+	ctx.provided ??= new Map();
+	ctx.provided.set(context.key, value);
 	return value;
 }
 
@@ -312,7 +321,7 @@ export function inject<T>(context: Context<T>): T {
 		frame !== undefined;
 		frame = frame.above
 	) {
-		if (frame.provided.has(context.key)) {
+		if (frame.provided?.has(context.key)) {
 			// NAMED CAST: `provide` stored it under this context's key, typed `T`
 			// there; the map erases what each key holds.
 			return frame.provided.get(context.key) as T;
@@ -357,6 +366,35 @@ const EMPTY_LIFECYCLE: ComponentLifecycle = {
 	disposers: [],
 };
 
+/**
+ * A template and what rides on it: the lifecycle of the component that made it
+ * and the provider of its accessors, under symbols rather than being part of
+ * what a template is. A template made by hand has neither.
+ */
+interface Carrier extends TemplateResult {
+	[COMPONENT_LIFECYCLE]?: unknown;
+	[TEMPLATE_PROVIDER]?: unknown;
+}
+
+/**
+ * @internal A template with room for both. An object that gains a property
+ * after it was made changes shape, which cost more than building it.
+ */
+export function createTemplate(
+	strings: TemplateStringsArray,
+	values: readonly unknown[],
+): TemplateResult {
+	const result: Carrier = {
+		strings,
+		values,
+		[TEMPLATE_RESULT_BRAND]: true,
+		[COMPONENT_LIFECYCLE]: undefined,
+		[TEMPLATE_PROVIDER]: undefined,
+	};
+	rememberContext(result, values);
+	return result;
+}
+
 function wrapWithLifecycle(
 	result: TemplateResult,
 	ctx: ComponentContext,
@@ -378,26 +416,27 @@ function wrapWithLifecycle(
 	const existing = readComponentLifecycle(result);
 	if (
 		ctx.owned.length === 0 &&
-		ctx.cleanups.length === 0 &&
-		ctx.mountHooks.length === 0
+		ctx.cleanups === undefined &&
+		ctx.mountHooks === undefined
 	) {
 		if (existing === undefined) {
-			Reflect.set(result, COMPONENT_LIFECYCLE, EMPTY_LIFECYCLE);
+			const carrier: Carrier = result;
+			carrier[COMPONENT_LIFECYCLE] = EMPTY_LIFECYCLE;
 		}
 		return result;
 	}
-	const cleanups = [...ctx.owned, ...ctx.cleanups];
+	const mountHooks = ctx.mountHooks ?? [];
+	const cleanups = [...ctx.owned, ...(ctx.cleanups ?? [])];
 	const lifecycle: ComponentLifecycle =
 		existing === undefined
-			? { mountHooks: ctx.mountHooks, cleanups, disposers: ctx.owned }
+			? { mountHooks, cleanups, disposers: ctx.owned }
 			: {
-					mountHooks: [...ctx.mountHooks, ...existing.mountHooks],
+					mountHooks: [...mountHooks, ...existing.mountHooks],
 					cleanups: [...cleanups, ...existing.cleanups],
 					disposers: [...ctx.owned, ...existing.disposers],
 				};
-	// Through Reflect: the result is a template, and the lifecycle rides on it
-	// under a symbol rather than being part of what a template is.
-	Reflect.set(result, COMPONENT_LIFECYCLE, lifecycle);
+	const carrier: Carrier = result;
+	carrier[COMPONENT_LIFECYCLE] = lifecycle;
 	return result;
 }
 
@@ -410,7 +449,11 @@ function wrapWithLifecycle(
 export function readComponentLifecycle(
 	result: TemplateResult,
 ): ComponentLifecycle | undefined {
-	const carried: unknown = Reflect.get(result, COMPONENT_LIFECYCLE);
+	const carrier: Carrier = result;
+	const carried = carrier[COMPONENT_LIFECYCLE];
+	// Its own are known; one from another copy of aurora is checked.
+	if (carried === undefined) return undefined;
+	if (carried === EMPTY_LIFECYCLE) return EMPTY_LIFECYCLE;
 	return isComponentLifecycle(carried) ? carried : undefined;
 }
 
@@ -436,6 +479,7 @@ function isComponentLifecycle(value: unknown): value is ComponentLifecycle {
  */
 export function onMount(fn: EffectCallback): void {
 	const ctx = activeContext();
+	ctx.mountHooks ??= [];
 	ctx.mountHooks.push(fn);
 }
 
@@ -446,5 +490,6 @@ export function onMount(fn: EffectCallback): void {
  */
 export function onUnmount(fn: () => void): void {
 	const ctx = activeContext();
+	ctx.cleanups ??= [];
 	ctx.cleanups.push(fn);
 }

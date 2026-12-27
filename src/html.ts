@@ -17,12 +17,8 @@
  * placeholders.
  */
 
-import { rememberContext } from "./component.js";
-import {
-	isTemplateResult,
-	TEMPLATE_RESULT_BRAND,
-	type TemplateResult,
-} from "./types.js";
+import { createTemplate } from "./component.js";
+import { isTemplateResult, type TemplateResult } from "./types.js";
 
 /**
  * Tagged-template entrypoint. The `strings` array is reference-stable per
@@ -33,13 +29,7 @@ export function html(
 	strings: TemplateStringsArray,
 	...values: unknown[]
 ): TemplateResult {
-	const result: TemplateResult = {
-		strings,
-		values,
-		[TEMPLATE_RESULT_BRAND]: true,
-	};
-	rememberContext(result, values);
-	return result;
+	return createTemplate(strings, values);
 }
 
 export { isTemplateResult };

@@ -15,6 +15,14 @@ import {
 } from "./component.js";
 import { isSignal, readValue } from "./reactive.js";
 import {
+	attributeSpelling,
+	type RenderPlan,
+	renderPlan,
+	SLOT_CLOSE,
+	SLOT_OPEN,
+	wholeValueCloser,
+} from "./ssrPlan.js";
+import {
 	assertBindable,
 	assertBindableProperty,
 	assertInputValue,
@@ -129,16 +137,16 @@ interface HeldValue {
 }
 
 /**
- * Did a template stringified since this was last cleared end anywhere but in
- * plain text — a tag, an attribute value, a `<script>` or an `<svg>` left open?
+ * How many templates ended anywhere but in plain text — a tag, an attribute
+ * value, a `<script>` or an `<svg>` left open.
  *
- * The template around it then has to scan its markup to know where it stands.
- * It is the rare case, and the only one: a template that ends where it began
- * leaves the scanner of the one around it where it was. Scanning it regardless
- * read every element once per template above it, and was half of what rendering
- * a list of components cost.
+ * When it moved while a slot was stringified, the template around that slot has
+ * to scan its markup to know where it stands. It is the rare case, and the only
+ * one: a template that ends where it began leaves the scanner of the one around
+ * it where it was. Only ever counted up, so a render that throws half way can
+ * make another one scan for nothing, never skip a scan it needed.
  */
-let leftOpen = false;
+let openEnds = 0;
 
 /** Where the scanner went over a segment's static text, from where. */
 interface StaticTransition {
@@ -189,11 +197,95 @@ function stringifyTemplateResult(result: TemplateResult): string {
 }
 
 function stringifyTemplate(result: TemplateResult): string {
+	const plan = renderPlan(result.strings);
+	return plan === null
+		? scanTemplate(result, 0, "", new TemplateScanner())
+		: followPlan(result, plan);
+}
+
+/** Render by the template's plan: nothing to scan, only values to write. */
+function followPlan(result: TemplateResult, plan: RenderPlan): string {
+	const { values } = result;
+	let out = "";
+	for (const step of plan.steps) {
+		out += step.before;
+		switch (step.kind) {
+			case "text": {
+				const ends = openEnds;
+				const rendered = stringifyValue(values[step.slot], "text");
+				out += rendered;
+				if (openEnds !== ends) {
+					// What follows does not read as the plan says any more.
+					const scanner = new TemplateScanner();
+					scanner.replay(scanner.snapshot(), step.state);
+					scanner.consume(rendered);
+					return scanTemplate(result, step.slot + 1, out + SLOT_CLOSE, scanner);
+				}
+				break;
+			}
+			case "boolean":
+				if (resolveBooleanValue(values[step.slot])) out += step.markup;
+				break;
+			case "attribute": {
+				const { whole } = step;
+				if (whole === undefined) {
+					out += stringifyValue(values[step.slot], "quoted-value");
+					break;
+				}
+				const value = resolveOnce(values[step.slot]);
+				if (whole.optional && isAbsent(value)) break;
+				out += whole.open + stringifyWhole(value, "quoted-value") + whole.close;
+				break;
+			}
+			case "url": {
+				const { whole, texts, slots, element, attribute } = step;
+				let markup = texts[0] ?? "";
+				if (whole !== undefined) {
+					const value = resolveOnce(values[slots[0] ?? 0]);
+					if (whole.optional && isAbsent(value)) break;
+					out += whole.open;
+					markup += stringifyWhole(value, "quoted-value");
+				} else {
+					for (let k = 0; k < slots.length; k++) {
+						markup += stringifyValue(values[slots[k] ?? 0], "quoted-value");
+						markup += texts[k + 1] ?? "";
+					}
+				}
+				out += guardUrlMarkup(markup, element, attribute, "quoted-value");
+				if (whole !== undefined) out += whole.close;
+				break;
+			}
+		}
+	}
+	if (plan.endsOpen) openEnds += 1;
+	return out + plan.tail;
+}
+
+/** Does a slot that is a whole attribute value leave the attribute out? */
+function isAbsent(value: unknown): boolean {
+	return value === null || value === undefined || value === false;
+}
+
+/** The markup of a slot that is a whole attribute value, once resolved. */
+function stringifyWhole(value: unknown, context: BindablePosition): string {
+	return value === true ? "" : stringifyValue(value, context);
+}
+
+/**
+ * Render with the scanner, slot by slot, from segment `start` — the templates
+ * that have no plan, or the rest of one whose plan stopped holding.
+ */
+function scanTemplate(
+	result: TemplateResult,
+	start: number,
+	written: string,
+	scanner: TemplateScanner,
+): string {
 	const { values } = result;
 	// Unquoted values holding a slot come back quoted, and each slot's directive
 	// is read by the scanner — see `prepareTemplate`.
 	const { strings, directives } = prepareTemplate(result.strings);
-	let out = "";
+	let out = written;
 	let held: HeldValue | undefined;
 	/**
 	 * A `<textarea .value="${v}">`'s text, waiting for the tag to close.
@@ -211,7 +303,6 @@ function stringifyTemplate(result: TemplateResult): string {
 	 * is checked against the input's `type`, which may still be ahead of it.
 	 */
 	let pendingInputValue: { value: unknown } | undefined;
-	const scanner = new TemplateScanner();
 	const transitions = staticTransitions(strings);
 	/** The state a recorded transition left the scanner in, until it moves again. */
 	let reached: ScannerState | undefined;
@@ -256,23 +347,9 @@ function stringifyTemplate(result: TemplateResult): string {
 		if (held === undefined) return;
 		const { markup, fromSlot, element, attribute, context } = held;
 		held = undefined;
-		if (!needsNeutralising(markup, fromSlot, element, attribute)) {
-			out += markup;
-		} else if (isUrlList(element, attribute)) {
-			// Each unsafe item has to be prefixed, so the value is rebuilt — from
-			// what the escapes above stand for, escaped again for where it sits.
-			const value = neutralizeUrlValue(
-				element,
-				attribute,
-				decodeOwnEscapes(markup),
-			);
-			out +=
-				context === "quoted-value"
-					? escapeAttr(value)
-					: escapeUnquotedAttr(value);
-		} else {
-			out += UNSAFE_URL_PREFIX + markup;
-		}
+		out += fromSlot
+			? guardUrlMarkup(markup, element, attribute, context)
+			: markup;
 	};
 
 	/**
@@ -375,8 +452,8 @@ function stringifyTemplate(result: TemplateResult): string {
 	// Which quote closes the directive currently being skipped, so the closing
 	// one consumed is the one that was opened. Undefined when none is pending.
 	let pendingClosingQuote: '"' | "'" | undefined;
-	for (const [i, raw] of strings.entries()) {
-		let segment = raw;
+	for (let i = start; i < strings.length; i++) {
+		let segment = strings[i] ?? "";
 		if (pendingClosingQuote !== undefined) {
 			segment =
 				pendingClosingQuote === '"'
@@ -460,10 +537,9 @@ function stringifyTemplate(result: TemplateResult): string {
 				const binding =
 					scanner.attribute === "motion" || scanner.attribute === "scroll-y";
 				const resolved = binding ? null : resolveOnce(value);
-				const spelled =
-					resolved === null || resolved === undefined || resolved === false
-						? attributeSpelling(segment, scanner.attribute)
-						: undefined;
+				const spelled = isAbsent(resolved)
+					? attributeSpelling(segment, scanner.attribute)
+					: undefined;
 				if (spelled !== undefined && out.endsWith(spelled)) {
 					// Left out, name and all — written empty, it stayed in the DOM,
 					// since a static value is never replayed at hydration.
@@ -473,7 +549,7 @@ function stringifyTemplate(result: TemplateResult): string {
 					if (closer !== "") pendingClosingQuote = closer;
 				} else {
 					if (held !== undefined) held.fromSlot = true;
-					write(resolved === true ? "" : stringifyValue(resolved, position));
+					write(stringifyWhole(resolved, position));
 				}
 			} else if (position !== "text") {
 				if (held !== undefined) held.fromSlot = true;
@@ -492,35 +568,25 @@ function stringifyTemplate(result: TemplateResult): string {
 				// (collapseMarkerRanges) so paths align exactly; the range also
 				// anchors scalar text updates and nested-template swaps. Same
 				// part-marker approach as lit-html / Solid.
-				const outer = leftOpen;
-				leftOpen = false;
-				let rendered: string;
-				let moves = false;
-				try {
-					rendered = stringifyValue(value, "text");
-					moves = leftOpen;
-				} finally {
-					// Passed up: once one was left open, the markers around it read
-					// differently in the whole than they did to the template it is in.
-					leftOpen = outer || moves;
-				}
+				const ends = openEnds;
+				const rendered = stringifyValue(value, "text");
 				// The markers are aurora's own and must stay invisible to the
 				// scanner, so they go straight out rather than through `write`.
 				// A text slot is never inside a held value anyway.
-				out += `<!--${SLOT_START}-->`;
+				out += SLOT_OPEN;
 				out += rendered;
-				out += `<!--${SLOT_END}-->`;
+				out += SLOT_CLOSE;
 				// A nested template's markup moves the scanner only if it was left
 				// open, or if it reads differently here than on its own: inside an
 				// `<svg>`. Escaped text holds no `<` and never does.
-				if (moves || !scanner.inPlainText) consume(rendered);
+				if (openEnds !== ends || !scanner.inPlainText) consume(rendered);
 			}
 		}
 	}
 	// A template that ends inside an attribute value — `<a href="${x}` with no
 	// closing quote — still has to emit what it held, guarded.
 	release();
-	if (!scanner.inPlainText) leftOpen = true;
+	if (!scanner.inPlainText) openEnds += 1;
 	return out;
 }
 
@@ -556,6 +622,27 @@ const OWN_ESCAPES: ReadonlyArray<readonly [string, string]> = [
 	["&amp;", "&"],
 ];
 
+/** A URL value a slot is part of, made inert if it has to be. */
+function guardUrlMarkup(
+	markup: string,
+	element: string,
+	attribute: string,
+	context: "quoted-value" | "unquoted-value",
+): string {
+	if (!needsNeutralising(markup, element, attribute)) return markup;
+	if (!isUrlList(element, attribute)) return UNSAFE_URL_PREFIX + markup;
+	// Each unsafe item has to be prefixed, so the value is rebuilt — from what
+	// the escapes stand for, escaped again for where it sits.
+	const value = neutralizeUrlValue(
+		element,
+		attribute,
+		decodeOwnEscapes(markup),
+	);
+	return context === "quoted-value"
+		? escapeAttr(value)
+		: escapeUnquotedAttr(value);
+}
+
 /**
  * Does this held value have to be made inert?
  *
@@ -568,11 +655,9 @@ const OWN_ESCAPES: ReadonlyArray<readonly [string, string]> = [
  */
 function needsNeutralising(
 	markup: string,
-	fromSlot: boolean,
 	element: string,
 	attribute: string,
 ): boolean {
-	if (!fromSlot) return false;
 	if (!markup.includes(":") && !markup.includes("&")) return false;
 	return isUnsafeUrlValue(element, attribute, decodeOwnEscapes(markup));
 }
@@ -584,10 +669,6 @@ function decodeOwnEscapes(markup: string): string {
 	}
 	return out;
 }
-
-/** Boundary-marker comment payloads (kept in sync with hydrate.ts). */
-const SLOT_START = "$";
-const SLOT_END = "/$";
 
 /**
  * Read a boolean attribute's value the way the client reads it: a signal or a
@@ -628,48 +709,6 @@ function resolveOnce(value: unknown): unknown {
 }
 
 /**
- * The quote that closes an attribute value made of this one slot — `""` for an
- * unquoted one — or undefined when the slot is only part of the value.
- *
- * The client tells the two apart by parsing (`html.ts`): a value that is exactly
- * the slot's placeholder is a whole-value slot, anything else is joined with its
- * static text. Here that is the value opening in the segment before, with
- * nothing in it yet, and ending at the very start of the one after.
- */
-function wholeValueCloser(
-	segment: string,
-	scanner: TemplateScanner,
-	next: string,
-): '"' | "'" | "" | undefined {
-	// An empty segment is a slot right after another one: the value opened before.
-	if (segment === "" || scanner.valueLength !== 0) return undefined;
-	if (scanner.position === "quoted-value") {
-		// Nothing consumed since the value opened, so the segment ends on its quote.
-		const quote = segment.charAt(segment.length - 1);
-		if (quote !== '"' && quote !== "'") return undefined;
-		return next.startsWith(quote) ? quote : undefined;
-	}
-	const first = next.charAt(0);
-	return first === ">" || /^[\t\n\f\r ]$/.test(first) ? "" : undefined;
-}
-
-/**
- * How `attribute` was spelled at the end of `segment`, from the whitespace
- * before its name to its opening quote — or undefined if the segment does not
- * end that way.
- */
-function attributeSpelling(
-	segment: string,
-	attribute: string,
-): string | undefined {
-	const match = segment.match(
-		/[\t\n\f\r ]*([^\t\n\f\r "'>/=]+)[\t\n\f\r ]*=[\t\n\f\r ]*["']?$/,
-	);
-	if (match === null) return undefined;
-	return match[1]?.toLowerCase() === attribute ? match[0] : undefined;
-}
-
-/**
  * `markup` says whether a nested template may be written as markup: only in a
  * text region, which is why it defaults to that. A textarea's `.value` is text
  * escaped for text, and still no place for markup.
@@ -679,6 +718,9 @@ function stringifyValue(
 	context: BindablePosition,
 	markup: boolean = context === "text",
 ): string {
+	// Text first: it is most of what a page is made of.
+	if (typeof value === "string") return escapeFor(value, context);
+	if (typeof value === "number") return String(value);
 	if (value === null || value === undefined || value === false) return "";
 	// "true", as the client writes it into a value it joins with static text or
 	// assigns to `.value`. A slot that is the whole value is handled before this.
@@ -711,21 +753,56 @@ function stringifyValue(
 	// Plain value — escaped for the context it is written into. The URL decision
 	// is NOT made here: it needs the whole attribute value, and only the caller
 	// has that, once it has held the value to its end.
-	const text = String(value);
+	return escapeFor(String(value), context);
+}
+
+function escapeFor(text: string, context: BindablePosition): string {
 	if (context === "text") return escapeText(text);
 	return context === "quoted-value"
 		? escapeAttr(text)
 		: escapeUnquotedAttr(text);
 }
 
+/** What to write for a character, by its code. All of them are below `?`. */
+type References = ReadonlyMap<number, string>;
+
+const TEXT_REFERENCES: References = new Map([
+	[38, "&amp;"],
+	[60, "&lt;"],
+	[62, "&gt;"],
+]);
+
+const ATTRIBUTE_REFERENCES: References = new Map([
+	...TEXT_REFERENCES,
+	[34, "&quot;"],
+	[39, "&#39;"],
+	// A raw CR in an attribute value does not survive being parsed: the
+	// tokenizer normalises it to a newline, so the DOM built from this
+	// markup held a different string than the one the client's
+	// `setAttribute` wrote, and hydration reported a mismatch on a value
+	// that was never wrong. A character reference is decoded after that
+	// normalisation, which is how a CR is kept.
+	[13, "&#13;"],
+]);
+
+/** Write `s` with references, in one pass from the first character that needs one. */
+function escapeFrom(s: string, first: number, references: References): string {
+	let out = "";
+	let from = 0;
+	for (let at = first; at < s.length; at++) {
+		const code = s.charCodeAt(at);
+		if (code > 62) continue;
+		const reference = references.get(code);
+		if (reference === undefined) continue;
+		out += s.slice(from, at) + reference;
+		from = at + 1;
+	}
+	return out + s.slice(from);
+}
+
 function escapeText(s: string): string {
-	// Most values hold nothing to escape, and one test is cheaper than three
-	// searches.
-	if (!/[&<>]/.test(s)) return s;
-	return s
-		.replaceAll("&", "&amp;")
-		.replaceAll("<", "&lt;")
-		.replaceAll(">", "&gt;");
+	const first = s.search(/[&<>]/);
+	return first === -1 ? s : escapeFrom(s, first, TEXT_REFERENCES);
 }
 
 function escapeAttr(s: string): string {
@@ -736,22 +813,8 @@ function escapeAttr(s: string): string {
 	// attribute. `>` isn't strictly required inside a quoted value but is
 	// escaped to stay safe under stray scanners that hunt tag boundaries
 	// before resolving the quote context.
-	if (!/[&<>"'\r]/.test(s)) return s;
-	return (
-		s
-			.replaceAll("&", "&amp;")
-			.replaceAll('"', "&quot;")
-			.replaceAll("'", "&#39;")
-			.replaceAll("<", "&lt;")
-			.replaceAll(">", "&gt;")
-			// A raw CR in an attribute value does not survive being parsed: the
-			// tokenizer normalises it to a newline, so the DOM built from this
-			// markup held a different string than the one the client's
-			// `setAttribute` wrote, and hydration reported a mismatch on a value
-			// that was never wrong. A character reference is decoded after that
-			// normalisation, which is how a CR is kept.
-			.replaceAll("\r", "&#13;")
-	);
+	const first = s.search(/[&<>"'\r]/);
+	return first === -1 ? s : escapeFrom(s, first, ATTRIBUTE_REFERENCES);
 }
 
 /**

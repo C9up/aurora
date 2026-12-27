@@ -29,10 +29,12 @@ import type {
 	AttrSlot,
 	BooleanAttrSlot,
 	EventSlot,
+	NodePath,
 	PropSlot,
 	Slot,
 	Template,
 	TextSlot,
+	Walk,
 } from "./types.js";
 
 const TEMPLATE_CACHE = new WeakMap<TemplateStringsArray, Template>();
@@ -359,7 +361,30 @@ function compile(strings: TemplateStringsArray): Template {
 	}
 
 	const slots = collectSlots(tpl, classification, strings);
-	return { element: tpl, slots };
+	return { element: tpl, slots, walk: planWalk(tpl.content, slots) };
+}
+
+/** One step per node on the way to a slot, however many slots are past it. */
+function planWalk(content: DocumentFragment, slots: readonly Slot[]): Walk {
+	const only = content.childNodes.length === 1 ? content.firstChild : null;
+	const root = only !== null && isElementNode(only) ? only : undefined;
+	const steps: number[] = [];
+	const reached = new Map<string, number>([["", 0]]);
+	const reach = (path: NodePath): number => {
+		const key = path.join(".");
+		const known = reached.get(key);
+		if (known !== undefined) return known;
+		const last = path[path.length - 1] ?? 0;
+		const parent = path.slice(0, -1);
+		steps.push(last === 0 ? reach(parent) : ~reach([...parent, last - 1]));
+		const node = steps.length;
+		reached.set(key, node);
+		return node;
+	};
+	const targets = slots.map(({ path }) =>
+		reach(root === undefined ? path : path.slice(1)),
+	);
+	return { root, steps, targets };
 }
 
 /**

@@ -167,7 +167,7 @@ function renderValueToNodes(
 	cleanups: Disposer[],
 	queue: MountQueue,
 	doc: Document,
-): ChildNode[] {
+): readonly ChildNode[] {
 	if (value === null || value === undefined || value === false) return [];
 	const list = readEach(value);
 	if (list !== undefined) {
@@ -186,8 +186,7 @@ function renderValueToNodes(
 		// Collect into the queue we were handed. Whoever calls this owns the
 		// queue, because only they know when the nodes reach the document —
 		// an `onMount` that measures or positions has to see a live node.
-		const { fragment } = mount(value, cleanups, queue);
-		return Array.from(fragment.childNodes);
+		return mount(value, cleanups, queue).nodes;
 	}
 	if (value instanceof Node) {
 		// A fragment is its children: inserting one empties it, so a range that

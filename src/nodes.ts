@@ -37,8 +37,3 @@ export function isChildNode(node: Node): node is ChildNode {
 		type === 10
 	);
 }
-
-/** A document fragment — what cloning a template's content gives back. */
-export function isFragmentNode(node: Node): node is DocumentFragment {
-	return node.nodeType === 11;
-}

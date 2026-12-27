@@ -100,7 +100,7 @@ interface Computation {
 	firstSource: Link | undefined;
 	lastSource: Link | undefined;
 	/** Cleanups registered by its last run, run before the next and at disposal. */
-	readonly cleanups: Array<() => void>;
+	cleanups: Array<() => void> | undefined;
 	/** Disposers of what its last run created, ended before the next run. */
 	readonly owned: Array<() => void>;
 	/**
@@ -124,7 +124,7 @@ interface Computation {
 	 */
 	reentered: boolean;
 	/** The body: an effect's callback, a memo's recomputation. */
-	execute(): void;
+	readonly execute: (self: Computation) => void;
 }
 
 // `undefined` entries are untrack() sentinels — a read while one is on
@@ -275,7 +275,7 @@ function run(c: Computation): void {
 	const prevRunning = running;
 	running = c;
 	try {
-		c.execute();
+		c.execute(c);
 	} finally {
 		running = prevRunning;
 		setOwner(prevOwner);
@@ -335,7 +335,7 @@ function createComputation(
 		kind,
 		firstSource: undefined,
 		lastSource: undefined,
-		cleanups: [],
+		cleanups: undefined,
 		owned: [],
 		depth: running === undefined ? 0 : running.depth + 1,
 		node: undefined,
@@ -344,7 +344,7 @@ function createComputation(
 		ran: false,
 		active: false,
 		reentered: false,
-		execute: () => execute(c),
+		execute,
 	};
 	if (kind === "memo") c.node = createDependency(c);
 	return c;
@@ -459,7 +459,7 @@ export function isSignal<T = unknown>(value: unknown): value is Signal<T> {
 export function effect(fn: EffectCallback): () => void {
 	const c = createComputation("effect", (self) => {
 		const teardown = fn();
-		if (typeof teardown === "function") self.cleanups.push(teardown);
+		if (typeof teardown === "function") addCleanup(self, teardown);
 	});
 	batchDepth++;
 	try {
@@ -495,7 +495,13 @@ export function onDispose(fn: () => void): void {
  */
 export function onCleanup(fn: () => void): void {
 	const obs = activeObserver();
-	if (obs) obs.cleanups.push(fn);
+	if (obs) addCleanup(obs, fn);
+}
+
+/** Most computations never have one, so the list is made for the first. */
+function addCleanup(c: Computation, fn: () => void): void {
+	if (c.cleanups === undefined) c.cleanups = [fn];
+	else c.cleanups.push(fn);
 }
 
 /**
@@ -577,8 +583,9 @@ export function memo<T>(
 }
 
 function runCleanups(c: Computation): void {
-	if (c.cleanups.length === 0) return;
-	const queued = c.cleanups.splice(0, c.cleanups.length);
+	const queued = c.cleanups;
+	if (queued === undefined) return;
+	c.cleanups = undefined;
 	for (const cleanup of queued) {
 		try {
 			cleanup();

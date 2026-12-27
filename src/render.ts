@@ -16,7 +16,7 @@
 import { getTemplate } from "./compile.js";
 import { bindTemplateContext, readComponentLifecycle } from "./component.js";
 import { type EachList, readEach, readEachItems } from "./each.js";
-import { E_AURORA_DUPLICATE_KEY, E_AURORA_INTERNAL } from "./errors.js";
+import { E_AURORA_DUPLICATE_KEY } from "./errors.js";
 import { bindGesture, isGestureName, withLocation } from "./gestures.js";
 import {
 	firstWindow,
@@ -26,12 +26,7 @@ import {
 	sameWindow,
 } from "./lazy.js";
 import { bindMotionDom, bindScrollDom } from "./motionDom.js";
-import {
-	isChildNode,
-	isCommentNode,
-	isElementNode,
-	isFragmentNode,
-} from "./nodes.js";
+import { isChildNode, isCommentNode, isElementNode } from "./nodes.js";
 import {
 	batch,
 	effect,
@@ -52,7 +47,6 @@ import {
 	type EffectCallback,
 	type EventSlot,
 	isTemplateResult,
-	type NodePath,
 	type PropSlot,
 	type Slot,
 	type TemplateResult,
@@ -134,8 +128,8 @@ export function render(
 		} finally {
 			setOwner(previousOwner);
 		}
-		const { fragment, owned } = built;
-		container.appendChild(fragment);
+		const { content, owned } = built;
+		container.appendChild(content);
 
 		// `onMount` hooks fire after the fragment is live in the document so
 		// callbacks that measure / focus / observe see a real DOM. A returned
@@ -176,7 +170,7 @@ interface MultiAttrGroup {
 }
 
 /**
- * A template built into a fragment, and the nodes of that fragment it owns.
+ * A template built, not in the document yet, and the nodes of it that it owns.
  *
  * It owns its template's own top-level nodes — static content and the anchors
  * of its slots — and nothing a slot put in front of an anchor. What a slot
@@ -185,7 +179,10 @@ interface MultiAttrGroup {
  * the root kept for the life of the page held every page a slot had shown.
  */
 export interface Mounted {
-	fragment: DocumentFragment;
+	/** What to insert: a fragment, or the template's only element. */
+	content: DocumentFragment | Element;
+	/** The same as nodes, in order: what the slots put at the top level too. */
+	nodes: readonly ChildNode[];
 	owned: ChildNode[];
 }
 
@@ -202,20 +199,18 @@ export function mount(
 	queue: MountQueue,
 ): Mounted {
 	const tpl = getTemplate(result.strings);
+	const { root, steps, targets } = tpl.walk;
 	// Imported, not cloned: a clone belongs to the template's inert document,
 	// whose timeline never runs, and an animation a `motion=${…}` starts before
 	// the element is in the page was lost when the page adopted it.
-	const fragment = tpl.element.ownerDocument.importNode(
-		tpl.element.content,
+	const content = tpl.element.ownerDocument.importNode(
+		root ?? tpl.element.content,
 		true,
 	);
-	if (!isFragmentNode(fragment)) {
-		throw new E_AURORA_INTERNAL([
-			"render: cloning a template's content did not give a fragment",
-		]);
-	}
 	// Before any slot puts its content in.
-	const owned = Array.from(fragment.childNodes);
+	const owned = isChildNode(content)
+		? [content]
+		: Array.from(content.childNodes);
 
 	// Forward any component()-attached lifecycle from this result.
 	const lifecycle = readComponentLifecycle(result);
@@ -227,23 +222,30 @@ export function mount(
 	// Multi-slot attrs need every contributing value before we can join
 	// the final string. Collect them in a first pass, attach effects
 	// after.
-	const multiGroups = new Map<string, MultiAttrGroup>();
+	let multiGroups: Map<string, MultiAttrGroup> | undefined;
 
-	// Resolve EVERY slot's node before applying any of them. Applying a text
-	// slot inserts nodes into the fragment, which shifts the child indices the
-	// remaining paths were computed against — so a slot sitting after a nested
+	// Reach EVERY slot's node before applying any of them. Applying a text
+	// slot inserts nodes into the fragment, which shifts the siblings the
+	// remaining steps count on — so a slot sitting after a nested
 	// template (`${Icon()}${label}`) used to resolve to the wrong node, or to
 	// none, and silently never bound. Fragments exist precisely so a component
 	// needs no wrapper element; they must not cost the slots that follow them.
-	const resolved: Array<Node | null> = tpl.slots.map((slot) =>
-		resolvePath(fragment, slot.path),
-	);
+	const reached: Array<Node | null> = [content];
+	for (const step of steps) {
+		// Fail-soft: a step off the child list leaves the slots past it without a
+		// node, which are skipped below, instead of crashing the whole render.
+		const from = reached[step < 0 ? ~step : step] ?? null;
+		reached.push(
+			from === null ? null : step < 0 ? from.nextSibling : from.firstChild,
+		);
+	}
 
-	for (const [i, slot] of tpl.slots.entries()) {
-		const node = resolved[i];
+	for (let i = 0; i < tpl.slots.length; i++) {
+		const slot = tpl.slots[i];
+		if (slot === undefined) continue;
+		const node = reached[targets[i] ?? -1];
 		if (node === null || node === undefined) {
-			// Path didn't resolve — skip this binding rather than crash (see
-			// resolvePath). Degrades to a dead binding; the surrounding render
+			// Path didn't resolve — skip this binding rather than crash. Degrades to a dead binding; the surrounding render
 			// (and any command driving it) survives.
 			if (typeof console !== "undefined") {
 				console.warn(
@@ -285,37 +287,22 @@ export function mount(
 			continue;
 		}
 		if (slot.kind === "attr" && slot.staticParts !== undefined) {
+			multiGroups ??= new Map();
 			collectMultiAttr(slot, node, result.values[i], multiGroups);
 		} else {
 			applyElementSlot(slot, node, result.values[i], cleanups);
 		}
 	}
 
-	for (const group of multiGroups.values()) {
-		applyMultiAttrGroup(group, cleanups);
+	if (multiGroups !== undefined) {
+		for (const group of multiGroups.values()) {
+			applyMultiAttrGroup(group, cleanups);
+		}
 	}
 
-	return { fragment, owned };
-}
-
-function resolvePath(root: ParentNode, path: NodePath): Node | null {
-	let node: Node = root;
-	for (const i of path) {
-		// By siblings rather than `childNodes[i]`, which makes each node on the
-		// way a live list just to be indexed once.
-		let next = node.firstChild;
-		for (let k = i; k > 0 && next !== null; k--) next = next.nextSibling;
-		// Fail-soft: a path step that runs off the live child list means the
-		// tree diverged from the parsed template (a hydration desync). Return
-		// null so the caller skips the binding instead of dereferencing
-		// `undefined.childNodes` and crashing the whole render — which, when the
-		// render runs inside a command's onSuccess, used to masquerade as a
-		// task failure (and on a guarded page, a logout). Mirrors
-		// `resolvePathLive` in hydrate.ts.
-		if (next === null) return null;
-		node = next;
-	}
-	return node;
+	// A lone element has no slot beside it to add to what it is.
+	const nodes = isChildNode(content) ? owned : Array.from(content.childNodes);
+	return { content, nodes, owned };
 }
 
 function applyElementSlot(
@@ -588,7 +575,7 @@ export interface EachBinding {
 		value: unknown,
 		cleanups: Disposer[],
 		queue: MountQueue,
-	) => ChildNode[];
+	) => readonly ChildNode[];
 	/**
 	 * Hydration's: the rows the server rendered for `items`, built with
 	 * `list` (a lazy list hands its window's), leaving out the nodes in `skip`
@@ -636,6 +623,38 @@ export function bindEach(
 			out.push(n);
 		}
 		return out;
+	}
+
+	/**
+	 * Do the rows follow each other up to `end`, in this order? One look at each
+	 * node: a row out of place leaves the one expected before it never met.
+	 */
+	function inPlace(ordered: readonly PlacedRow[], parent: Node): boolean {
+		let expected = 0;
+		let n: Node | null = ordered[0]?.start ?? end;
+		if (n.parentNode !== parent) return false;
+		while (n !== null && n !== end) {
+			if (n === ordered[expected]?.start) expected++;
+			n = n.nextSibling;
+		}
+		return n === end && expected === ordered.length;
+	}
+
+	/** Dispose every row and take them all out, in one go when nothing moved them. */
+	function clear(): void {
+		const all = [...rows.values()];
+		for (const row of all) disposeRow(row);
+		const first = all[0];
+		const parent = end.parentNode;
+		if (first !== undefined && parent !== null && inPlace(all, parent)) {
+			const range = doc.createRange();
+			range.setStartBefore(first.start);
+			range.setEndBefore(end);
+			range.deleteContents();
+		} else {
+			for (const row of all) for (const n of nodesOf(row)) n.remove();
+		}
+		for (const row of all) starts.delete(row.start);
 	}
 
 	/** Put back any row that does not sit right before the one after it. */
@@ -741,16 +760,22 @@ export function bindEach(
 			// way as a placed row's.
 			const start = doc.createComment("");
 			waiting ??= doc.createDocumentFragment();
-			waiting.append(start, ...nodes);
+			waiting.appendChild(start);
+			for (const n of nodes) waiting.appendChild(n);
 			const row = place(fresh, start);
 			next.set(key, row);
 			built.push({ row, hooks });
 		}
-		for (const [key, row] of rows) {
-			if (next.has(key)) continue;
-			disposeRow(row);
-			for (const n of nodesOf(row)) n.remove();
-			starts.delete(row.start);
+		if (rows.size > 0 && built.length === next.size) {
+			// None stays.
+			clear();
+		} else {
+			for (const [key, row] of rows) {
+				if (next.has(key)) continue;
+				disposeRow(row);
+				for (const n of nodesOf(row)) n.remove();
+				starts.delete(row.start);
+			}
 		}
 		rows = next;
 
@@ -779,7 +804,9 @@ export function bindEach(
 		}
 		// Something else may have moved the rows since, a drag and drop library
 		// for one: where they were placed is then not where they are.
-		if (built.length < ordered.length) settle(ordered, parent);
+		if (built.length < ordered.length && !inPlace(ordered, parent)) {
+			settle(ordered, parent);
+		}
 
 		placed?.(ordered.map((row, i) => [keys[i], row.start]));
 
@@ -806,10 +833,8 @@ export function bindEach(
 	});
 	cleanups.push(() => {
 		dispose();
-		for (const row of rows.values()) {
-			disposeRow(row);
-			if (ownsNodes === true) for (const n of nodesOf(row)) n.remove();
-		}
+		if (ownsNodes === true) clear();
+		else for (const row of rows.values()) disposeRow(row);
 		rows = new Map();
 		starts.clear();
 	});
@@ -1129,7 +1154,7 @@ export function eachNodes(
 		value: unknown,
 		cleanups: Disposer[],
 		queue: MountQueue,
-	) => ChildNode[],
+	) => readonly ChildNode[],
 ): ChildNode[] {
 	const holder = doc.createDocumentFragment();
 	const end = doc.createComment("");
@@ -1166,7 +1191,7 @@ function disposeRow(row: ListRow): void {
 
 /** A value built into nodes: those to insert, and those the caller owns (see {@link Mounted}). */
 interface Rendered {
-	nodes: ChildNode[];
+	nodes: readonly ChildNode[];
 	owned: ChildNode[];
 }
 
@@ -1258,17 +1283,17 @@ function renderValueIntoNodes(
 		return { nodes, owned: [] };
 	}
 	if (Array.isArray(value)) {
-		const out: Rendered = { nodes: [], owned: [] };
+		const nodes: ChildNode[] = [];
+		const owned: ChildNode[] = [];
 		for (const item of value) {
 			const part = renderValueIntoNodes(item, cleanups, queue);
-			out.nodes.push(...part.nodes);
-			out.owned.push(...part.owned);
+			nodes.push(...part.nodes);
+			owned.push(...part.owned);
 		}
-		return out;
+		return { nodes, owned };
 	}
 	if (isTemplateResult(value)) {
-		const { fragment, owned } = mount(value, cleanups, queue);
-		return { nodes: Array.from(fragment.childNodes), owned };
+		return mount(value, cleanups, queue);
 	}
 	if (value instanceof Node) {
 		if (isChildNode(value)) return { nodes: [value], owned: [value] };
@@ -1552,11 +1577,17 @@ function applyEventSlot(
 	}
 	const click = slot.event === "click";
 	// Called as the DOM calls a listener: `this` is the element it is bound to.
+	let listener: typeof value | undefined = value;
 	const handler = (event: Event): void => {
+		if (listener === undefined) return;
 		// Where the click is in the element, as orbit's handlers read it.
 		if (click) withLocation(event, el);
-		Reflect.apply(value, event.currentTarget, [event]);
+		Reflect.apply(listener, event.currentTarget, [event]);
 	};
 	el.addEventListener(slot.event, handler);
-	cleanups.push(() => el.removeEventListener(slot.event, handler));
+	// Left on the element, which this template made and which goes with it: a
+	// list that empties took a listener off every row it was throwing away.
+	cleanups.push(() => {
+		listener = undefined;
+	});
 }
