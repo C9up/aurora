@@ -430,3 +430,49 @@ describe("each > on the server and through hydration", () => {
 		expect(host.textContent?.replace(/\s+/g, "")).toBe("cba");
 	});
 });
+
+describe("aurora > each > what a reorder touches", () => {
+	const five = [1, 2, 3, 4, 5].map((id) => ({ id, name: `n${id}` }));
+	const ids = (host: Element) =>
+		[...host.querySelectorAll("li")].map((li) => li.dataset.id).join("");
+
+	it("moves only the two rows that were swapped", () => {
+		const host = document.createElement("div");
+		const rows = signal(five);
+		const stop = render(list(rows), host);
+		const observer = new MutationObserver(() => {});
+		observer.observe(host, { childList: true, subtree: true });
+
+		const [a, b, c, d, e] = five;
+		if (!a || !b || !c || !d || !e) throw new Error("five rows");
+		rows([a, d, c, b, e]);
+
+		const moved = new Set(
+			observer
+				.takeRecords()
+				.flatMap((record) => [...record.addedNodes])
+				.flatMap((node) =>
+					node instanceof HTMLElement ? [node.dataset.id] : [],
+				),
+		);
+		observer.disconnect();
+		expect(ids(host)).toBe("14325");
+		expect(moved.size).toBe(2);
+		stop();
+	});
+
+	it("puts back rows that something else moved, for an unchanged order", () => {
+		const host = document.createElement("div");
+		const rows = signal(five);
+		const stop = render(list(rows), host);
+		const ul = host.querySelector("ul");
+		const first = host.querySelector("li");
+		// As a drag and drop library does: the element and its marker move.
+		const marker = first?.previousSibling;
+		if (!ul || !first || !marker) throw new Error("a first row");
+		ul.append(marker, first);
+		rows([...five]);
+		expect(ids(host)).toBe("12345");
+		stop();
+	});
+});

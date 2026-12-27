@@ -283,3 +283,23 @@ describe("aurora > reactive > memo", () => {
 		expect(seen).toEqual([2, 4, 6]);
 	});
 });
+
+describe("aurora > reactive > a memo that runs again inside its own run", () => {
+	it("keeps every subscription the inner run made", () => {
+		const a = signal(0);
+		const b = signal(0);
+		const seen: number[] = [];
+		const m = memo(() => {
+			const before = a();
+			if (b() < 1) b(1);
+			return before + a() + b();
+		});
+		effect(() => {
+			seen.push(m());
+		});
+		a(5);
+		b(9);
+		a(7);
+		expect(seen).toEqual([1, 11, 19, 23]);
+	});
+});

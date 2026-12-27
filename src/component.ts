@@ -341,10 +341,21 @@ const COMPONENT_LIFECYCLE: unique symbol = Symbol.for("aurora:component");
 export interface ComponentLifecycle {
 	mountHooks: ReadonlyArray<EffectCallback>;
 	/** Everything to run at unmount: the disposers below, then `onUnmount`. */
-	cleanups: Disposer[];
+	cleanups: readonly Disposer[];
 	/** Only the disposers of what setup created — what the server ends. */
-	disposers: Disposer[];
+	disposers: readonly Disposer[];
 }
+
+/**
+ * What a component that registered nothing hands its renderer. Shared, since
+ * most are like that; still attached, since a renderer tells a component from
+ * a plain template by it.
+ */
+const EMPTY_LIFECYCLE: ComponentLifecycle = {
+	mountHooks: [],
+	cleanups: [],
+	disposers: [],
+};
 
 function wrapWithLifecycle(
 	result: TemplateResult,
@@ -365,6 +376,16 @@ function wrapWithLifecycle(
 	// This one's hooks go FIRST: it is the outer component, and the renderer
 	// drains the queue outermost-first everywhere else.
 	const existing = readComponentLifecycle(result);
+	if (
+		ctx.owned.length === 0 &&
+		ctx.cleanups.length === 0 &&
+		ctx.mountHooks.length === 0
+	) {
+		if (existing === undefined) {
+			Reflect.set(result, COMPONENT_LIFECYCLE, EMPTY_LIFECYCLE);
+		}
+		return result;
+	}
 	const cleanups = [...ctx.owned, ...ctx.cleanups];
 	const lifecycle: ComponentLifecycle =
 		existing === undefined

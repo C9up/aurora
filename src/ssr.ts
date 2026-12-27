@@ -128,10 +128,27 @@ interface HeldValue {
 	fromSlot: boolean;
 }
 
+/**
+ * Did a template stringified since this was last cleared end anywhere but in
+ * plain text — a tag, an attribute value, a `<script>` or an `<svg>` left open?
+ *
+ * The template around it then has to scan its markup to know where it stands.
+ * It is the rare case, and the only one: a template that ends where it began
+ * leaves the scanner of the one around it where it was. Scanning it regardless
+ * read every element once per template above it, and was half of what rendering
+ * a list of components cost.
+ */
+let leftOpen = false;
+
 /** Where the scanner went over a segment's static text, from where. */
 interface StaticTransition {
 	/** The text scanned: a segment loses a closing quote on some renders only. */
 	readonly text: string;
+	/**
+	 * The `after` of the transition the scanner had just taken, when nothing was
+	 * scanned since: reached again, `before` need not be compared field by field.
+	 */
+	readonly from: ScannerState | undefined;
 	readonly before: ScannerState;
 	readonly after: ScannerState;
 }
@@ -196,6 +213,13 @@ function stringifyTemplate(result: TemplateResult): string {
 	let pendingInputValue: { value: unknown } | undefined;
 	const scanner = new TemplateScanner();
 	const transitions = staticTransitions(strings);
+	/** The state a recorded transition left the scanner in, until it moves again. */
+	let reached: ScannerState | undefined;
+	/** Scan text that is not a segment's own, which no transition covers. */
+	const consume = (text: string): void => {
+		reached = undefined;
+		scanner.consume(text);
+	};
 
 	/**
 	 * Move the scanner over the static text of segment `index`, replaying the
@@ -212,14 +236,19 @@ function stringifyTemplate(result: TemplateResult): string {
 		if (
 			known !== undefined &&
 			known.text === text &&
-			scanner.isAt(known.before)
+			((reached !== undefined && known.from === reached) ||
+				scanner.isAt(known.before))
 		) {
 			scanner.replay(known.before, known.after);
+			reached = known.after;
 			return;
 		}
+		const from = reached;
 		const before = scanner.snapshot();
 		scanner.consume(text);
-		transitions[index] = { text, before, after: scanner.snapshot() };
+		const after = scanner.snapshot();
+		transitions[index] = { text, from, before, after };
+		reached = after;
 	};
 
 	/** Emit the held value, guarded once, and go back to writing straight out. */
@@ -298,12 +327,12 @@ function stringifyTemplate(result: TemplateResult): string {
 			const end = scanner.valueEndIn(text);
 			if (end === -1) {
 				// The value runs past this chunk; all of it is value.
-				scanner.consume(text);
+				consume(text);
 				held.markup += text;
 				return;
 			}
 			// The value and the character that ends it, in one step.
-			scanner.consume(text.slice(0, end + 1));
+			consume(text.slice(0, end + 1));
 			held.markup += text.slice(0, end);
 			release();
 			// The character that ended the value belongs after it, and the rest of
@@ -312,7 +341,7 @@ function stringifyTemplate(result: TemplateResult): string {
 			write(text.slice(end + 1));
 			return;
 		}
-		if (index === undefined) scanner.consume(text);
+		if (index === undefined) consume(text);
 		else consumeStatic(text, index);
 		const position = scanner.position;
 		if (
@@ -463,22 +492,35 @@ function stringifyTemplate(result: TemplateResult): string {
 				// (collapseMarkerRanges) so paths align exactly; the range also
 				// anchors scalar text updates and nested-template swaps. Same
 				// part-marker approach as lit-html / Solid.
-				const rendered = stringifyValue(value, "text");
+				const outer = leftOpen;
+				leftOpen = false;
+				let rendered: string;
+				let moves = false;
+				try {
+					rendered = stringifyValue(value, "text");
+					moves = leftOpen;
+				} finally {
+					// Passed up: once one was left open, the markers around it read
+					// differently in the whole than they did to the template it is in.
+					leftOpen = outer || moves;
+				}
 				// The markers are aurora's own and must stay invisible to the
 				// scanner, so they go straight out rather than through `write`.
 				// A text slot is never inside a held value anyway.
 				out += `<!--${SLOT_START}-->`;
 				out += rendered;
 				out += `<!--${SLOT_END}-->`;
-				// A text-region value may itself carry markup (a nested template
-				// or a SafeString), so it has to move the scanner too.
-				scanner.consume(rendered);
+				// A nested template's markup moves the scanner only if it was left
+				// open, or if it reads differently here than on its own: inside an
+				// `<svg>`. Escaped text holds no `<` and never does.
+				if (moves || !scanner.inPlainText) consume(rendered);
 			}
 		}
 	}
 	// A template that ends inside an attribute value — `<a href="${x}` with no
 	// closing quote — still has to emit what it held, guarded.
 	release();
+	if (!scanner.inPlainText) leftOpen = true;
 	return out;
 }
 
@@ -677,6 +719,9 @@ function stringifyValue(
 }
 
 function escapeText(s: string): string {
+	// Most values hold nothing to escape, and one test is cheaper than three
+	// searches.
+	if (!/[&<>]/.test(s)) return s;
 	return s
 		.replaceAll("&", "&amp;")
 		.replaceAll("<", "&lt;")
@@ -691,6 +736,7 @@ function escapeAttr(s: string): string {
 	// attribute. `>` isn't strictly required inside a quoted value but is
 	// escaped to stay safe under stray scanners that hunt tag boundaries
 	// before resolving the quote context.
+	if (!/[&<>"'\r]/.test(s)) return s;
 	return (
 		s
 			.replaceAll("&", "&amp;")

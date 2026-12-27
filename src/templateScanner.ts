@@ -231,6 +231,7 @@ function sameModes(
 	a: readonly ScannerMode[] | undefined,
 	b: readonly ScannerMode[] | undefined,
 ): boolean {
+	if (a === b) return true;
 	const left = a ?? [];
 	const right = b ?? [];
 	if (left.length !== right.length) return false;
@@ -1133,6 +1134,19 @@ export class TemplateScanner {
 	 */
 	get element(): string {
 		return this.#tagMayBeRaw ? this.#tag : "";
+	}
+
+	/**
+	 * Is the cursor in ordinary HTML text, with no foreign content open — where
+	 * a template starts? What is written from here reads as it would on its own.
+	 */
+	get inPlainText(): boolean {
+		return (
+			this.#markup === "" &&
+			!this.#inTag &&
+			this.#rawText === "" &&
+			(this.#modes === undefined || this.#modes.length === 0)
+		);
 	}
 
 	/** Is the cursor inside a tag, anywhere between `<` and `>`? */

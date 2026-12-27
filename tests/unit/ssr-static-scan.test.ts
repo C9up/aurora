@@ -29,9 +29,32 @@ describe("aurora > ssr > static text scanned once", () => {
 		const second = renderToString(view("Ada"));
 
 		expect(second).toBe(first);
-		// Only what the slots inserted is scanned: the attribute value and the
-		// text. None of the template's own markup.
-		expect(consume.mock.calls.map(([chunk]) => chunk)).toEqual(["Ada", "Ada"]);
+		// Only the attribute value is scanned. The template's own markup is not,
+		// nor the text: escaped, it holds no `<` that could move the scanner.
+		expect(consume.mock.calls.map(([chunk]) => chunk)).toEqual(["Ada"]);
+	});
+
+	it("does not scan a nested template again for each template around it", () => {
+		const view = () => html`<ul>${[1, 2].map((n) => html`<li>${n}</li>`)}</ul>`;
+		const first = renderToString(view());
+
+		const consume = vi.spyOn(TemplateScanner.prototype, "consume");
+		expect(renderToString(view())).toBe(first);
+		expect(consume).not.toHaveBeenCalled();
+	});
+
+	it("scans a nested template that left something open, however deep", () => {
+		// `<script` reads as an attribute name to the template it is written in,
+		// whose nested one left a tag open. In the page, the marker after that one
+		// closes the tag first, and the script is a script.
+		const open = html`<input class="a" title="b`;
+		const middle = html`<td>${open}"${""}<script> text `;
+		expect(() => renderToString(html`<p>${middle}</p>`)).toThrow();
+
+		const script = html`<script>`;
+		expect(() =>
+			renderToString(html`<p>${html`<b>${script}</b>`}${"code()"}</p>`),
+		).toThrow(/cannot go inside <script>/);
 	});
 
 	it("renders the same markup from the recorded states as from a scan", () => {

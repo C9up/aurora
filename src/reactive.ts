@@ -55,20 +55,50 @@ const DIRTY = 2;
 type Freshness = typeof CLEAN | typeof CHECK | typeof DIRTY;
 
 /**
- * What a computation keeps of something it read: the observers to leave when
- * it re-runs or is disposed, and how to bring it up to date before deciding
- * whether it changed — a memo recomputes there, a signal is always current.
+ * Something a computation can read: a signal or a memo, and who reads it.
+ *
+ * The readers are a linked list rather than a `Set`: a page has far more
+ * signals than readers per signal, and an empty `Set` per signal was most of
+ * what creating one cost.
  */
 interface Dependency {
-	readonly observers: Set<Computation>;
-	refresh(): void;
+	/** The readers, in the order they subscribed. */
+	first: Link | undefined;
+	last: Link | undefined;
+	/**
+	 * The link of the innermost computation running now that read this, so a
+	 * second read in the same run subscribes nothing. Undefined between runs.
+	 */
+	current: Link | undefined;
+	/** The memo behind it, brought up to date before its value is trusted. */
+	readonly memo: Computation | undefined;
+}
+
+/** One computation reading one dependency: an entry of both their lists. */
+interface Link {
+	readonly dep: Dependency;
+	readonly reader: Computation;
+	/** Its neighbours among the dependency's readers. */
+	previous: Link | undefined;
+	next: Link | undefined;
+	/** The next thing the reader read. */
+	nextSource: Link | undefined;
+	/** `dep.current` before this link took its place: an outer run's, or none. */
+	readonly outer: Link | undefined;
+	/** Has its reader unsubscribed since? */
+	detached: boolean;
+}
+
+function createDependency(memo: Computation | undefined): Dependency {
+	return { first: undefined, last: undefined, current: undefined, memo };
 }
 
 /** An effect or a memo: something that runs, reads, and runs again. */
 interface Computation {
 	readonly kind: "effect" | "memo";
-	/** What its last run read. */
-	readonly sources: Set<Dependency>;
+	/** What its last run read, in the order it read it. */
+	firstSource: Link | undefined;
+	lastSource: Link | undefined;
 	/** Cleanups registered by its last run, run before the next and at disposal. */
 	readonly cleanups: Array<() => void>;
 	/** Disposers of what its last run created, ended before the next run. */
@@ -79,12 +109,20 @@ interface Computation {
 	 * and the child never runs against a state its parent is removing.
 	 */
 	readonly depth: number;
-	/** A memo's readers. Empty for an effect, which nothing reads. */
-	readonly observers: Set<Computation>;
+	/** What reads a memo subscribes to. Undefined for an effect, which nothing reads. */
+	node: Dependency | undefined;
 	state: Freshness;
 	disposed: boolean;
 	/** Whether it ran at least once, so a later run is a re-run. */
 	ran: boolean;
+	/** Is its body running now? */
+	active: boolean;
+	/**
+	 * Did a run start inside another of its own runs? A memo that writes can
+	 * cause it. What the outer one reads next is then looked up in the sources,
+	 * since `current` was handed back when the inner one ended.
+	 */
+	reentered: boolean;
 	/** The body: an effect's callback, a memo's recomputation. */
 	execute(): void;
 }
@@ -138,8 +176,50 @@ export function setOwner(
 function track(dep: Dependency): void {
 	const obs = activeObserver();
 	if (obs === undefined || obs.disposed) return;
-	dep.observers.add(obs);
-	obs.sources.add(dep);
+	const outer = dep.current;
+	if (outer !== undefined && outer.reader === obs) return;
+	if (obs.reentered && reads(obs, dep)) return;
+	const link: Link = {
+		dep,
+		reader: obs,
+		previous: dep.last,
+		next: undefined,
+		nextSource: undefined,
+		outer,
+		detached: false,
+	};
+	if (dep.last === undefined) dep.first = link;
+	else dep.last.next = link;
+	dep.last = link;
+	if (obs.lastSource === undefined) obs.firstSource = link;
+	else obs.lastSource.nextSource = link;
+	obs.lastSource = link;
+	dep.current = link;
+}
+
+/** Is `dep` among what `c` read so far? */
+function reads(c: Computation, dep: Dependency): boolean {
+	for (let link = c.firstSource; link !== undefined; link = link.nextSource) {
+		if (link.dep === dep) return true;
+	}
+	return false;
+}
+
+/** The run that made `link` is over: its dependency goes back to the outer run. */
+function release(link: Link): void {
+	if (link.dep.current !== link) return;
+	// An outer run that unsubscribed meanwhile — disposed, or run again inside
+	// itself — has to subscribe anew if it reads this once more.
+	let outer = link.outer;
+	while (outer?.detached) outer = outer.outer;
+	link.dep.current = outer;
+}
+
+/** Mark everything that reads `dep`. */
+function markReaders(dep: Dependency, state: Freshness): void {
+	for (let link = dep.first; link !== undefined; link = link.next) {
+		mark(link.reader, state);
+	}
 }
 
 /**
@@ -151,16 +231,18 @@ function mark(c: Computation, state: Freshness): void {
 	const wasClean = c.state === CLEAN;
 	c.state = state;
 	if (!wasClean) return;
-	if (c.kind === "effect") queue.push(c);
-	else for (const reader of c.observers) mark(reader, CHECK);
+	if (c.node === undefined) queue.push(c);
+	else markReaders(c.node, CHECK);
 }
 
 /** Bring `c` up to date: run it if something it read changed. */
 function update(c: Computation): void {
 	if (c.disposed) return;
 	if (c.state === CHECK) {
-		for (const source of c.sources) {
-			source.refresh();
+		// `nextSource` is read after the refresh: one that disposed `c` emptied
+		// its list, and there is nothing left to check.
+		for (let link = c.firstSource; link !== undefined; link = link.nextSource) {
+			if (link.dep.memo !== undefined) update(link.dep.memo);
 			// A memo that changed marked its readers dirty, this one included.
 			if (isDirty(c)) break;
 		}
@@ -185,6 +267,9 @@ function run(c: Computation): void {
 	c.state = CLEAN;
 	if (c.ran) probe.emit?.({ kind: c.kind });
 	c.ran = true;
+	const nested = c.active;
+	if (nested) c.reentered = true;
+	c.active = true;
 	observerStack.push(c);
 	const prevOwner = setOwner(c.owned);
 	const prevRunning = running;
@@ -195,6 +280,11 @@ function run(c: Computation): void {
 		running = prevRunning;
 		setOwner(prevOwner);
 		observerStack.pop();
+		for (let link = c.firstSource; link !== undefined; link = link.nextSource) {
+			release(link);
+		}
+		c.active = nested;
+		if (!nested) c.reentered = false;
 	}
 }
 
@@ -243,16 +333,20 @@ function createComputation(
 ): Computation {
 	const c: Computation = {
 		kind,
-		sources: new Set(),
+		firstSource: undefined,
+		lastSource: undefined,
 		cleanups: [],
 		owned: [],
 		depth: running === undefined ? 0 : running.depth + 1,
-		observers: new Set(),
+		node: undefined,
 		state: CLEAN,
 		disposed: false,
 		ran: false,
+		active: false,
+		reentered: false,
 		execute: () => execute(c),
 	};
+	if (kind === "memo") c.node = createDependency(c);
 	return c;
 }
 
@@ -278,10 +372,7 @@ export function signal<T>(
 ): Signal<T> {
 	const equals = options?.equals ?? Object.is;
 	let value = initial;
-	const node: Dependency = {
-		observers: new Set(),
-		refresh() {},
-	};
+	const node = createDependency(undefined);
 
 	function accessor(...args: [] | [T] | [(prev: T) => T]): T | undefined {
 		if (args.length === 0) {
@@ -292,15 +383,13 @@ export function signal<T>(
 		const next = isUpdater(arg) ? arg(value) : arg;
 		if (equals(value, next)) return;
 		value = next;
-		for (const observer of node.observers) mark(observer, DIRTY);
+		markReaders(node, DIRTY);
 		flushIfIdle();
 	}
 
-	// The brand is stamped through Reflect: the accessor is a function, and
-	// saying it is a branded object to write one property would be a lie the
-	// rest of the file then has to work around.
-	Reflect.set(accessor, SIGNAL_BRAND, true);
-	signalNodes.set(accessor, node);
+	// Written directly, not through Reflect, which made this one line most of
+	// what creating a signal cost.
+	accessor[SIGNAL_BRAND] = true as const;
 	// NAMED CAST: one implementation behind three overloads. TypeScript cannot
 	// check an overloaded call signature against a single implementation, and
 	// the brand it requires was stamped just above.
@@ -317,24 +406,25 @@ function isUpdater<T>(arg: T | ((prev: T) => T)): arg is (prev: T) => T {
 }
 
 /**
- * Test-only registry mapping a signal accessor to its backing node, so
- * `observerCount` can assert the observer Set doesn't leak. A WeakMap
- * keeps it off the public accessor surface and never retains a disposed
- * signal.
- */
-const signalNodes = new WeakMap<
-	object,
-	{ observers: { readonly size: number } }
->();
-
-/**
  * @internal Observer-count test seam for the untrack-leak invariant: a
- * read inside `untrack()` must NOT add an entry to a signal's observer
- * Set. Returns -1 for a value that isn't a tracked signal.
+ * read inside `untrack()` must NOT add a reader to a signal. Returns -1 for
+ * a value that is not a signal.
+ *
+ * It finds the signal's node by reading it as an observer would, then
+ * leaving: a registry of every signal, kept for this alone, cost each of them
+ * a `WeakMap` entry.
  */
 export function observerCount(sig: object): number {
-	const node = signalNodes.get(sig);
-	return node ? node.observers.size : -1;
+	if (!isSignal(sig)) return -1;
+	const observer = createComputation("effect", () => {
+		sig();
+	});
+	run(observer);
+	const node = observer.firstSource?.dep;
+	dispose(observer);
+	let count = 0;
+	for (let link = node?.first; link !== undefined; link = link.next) count++;
+	return count;
 }
 
 /**
@@ -470,17 +560,14 @@ export function memo<T>(
 		}
 		if (equals(box.value, next)) return;
 		box.value = next;
-		for (const reader of self.observers) mark(reader, DIRTY);
+		if (self.node !== undefined) markReaders(self.node, DIRTY);
 	});
-	const node: Dependency = {
-		observers: c.observers,
-		refresh: () => update(c),
-	};
+	const { node } = c;
 	run(c);
 	currentOwner?.push(() => dispose(c));
 	const read = (): T => {
 		if (c.state !== CLEAN) update(c);
-		track(node);
+		if (node !== undefined) track(node);
 		if (box === undefined) {
 			throw new E_AURORA_INTERNAL(["memo: the first computation did not run"]);
 		}
@@ -507,7 +594,20 @@ function disposeOwned(c: Computation): void {
 	for (const end of c.owned.splice(0, c.owned.length)) end();
 }
 
+/** Unsubscribe `c` from everything its last run read. */
 function detach(c: Computation): void {
-	for (const dep of c.sources) dep.observers.delete(c);
-	c.sources.clear();
+	let link = c.firstSource;
+	c.firstSource = undefined;
+	c.lastSource = undefined;
+	while (link !== undefined) {
+		const { dep, previous, next, nextSource } = link;
+		if (previous === undefined) dep.first = next;
+		else previous.next = next;
+		if (next === undefined) dep.last = previous;
+		else next.previous = previous;
+		link.detached = true;
+		release(link);
+		link.nextSource = undefined;
+		link = nextSource;
+	}
 }

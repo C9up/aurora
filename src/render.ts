@@ -301,7 +301,10 @@ export function mount(
 function resolvePath(root: ParentNode, path: NodePath): Node | null {
 	let node: Node = root;
 	for (const i of path) {
-		const next = node.childNodes[i];
+		// By siblings rather than `childNodes[i]`, which makes each node on the
+		// way a live list just to be indexed once.
+		let next = node.firstChild;
+		for (let k = i; k > 0 && next !== null; k--) next = next.nextSibling;
 		// Fail-soft: a path step that runs off the live child list means the
 		// tree diverged from the parsed template (a hydration desync). Return
 		// null so the caller skips the binding instead of dereferencing
@@ -309,7 +312,7 @@ function resolvePath(root: ParentNode, path: NodePath): Node | null {
 		// render runs inside a command's onSuccess, used to masquerade as a
 		// task failure (and on a guarded page, a logout). Mirrors
 		// `resolvePathLive` in hydrate.ts.
-		if (next === undefined) return null;
+		if (next === null) return null;
 		node = next;
 	}
 	return node;
@@ -362,6 +365,17 @@ function applyTextSlot(
 				renderValueIntoNodes(rowValue, rowCleanups, rowQueue).nodes,
 			ownsNodes: true,
 		});
+		return;
+	}
+	if (rendersNothing(value)) return;
+	if (isScalar(value)) {
+		// Text that never changes: none of what follows, which is there to
+		// replace it. Most of a list's slots are this.
+		const text = anchor.ownerDocument.createTextNode(String(value));
+		anchor.parentNode?.insertBefore(text, anchor);
+		// Even inside an element of the template: one that something else moved
+		// out of its row stays behind when the row goes, and must not show it.
+		cleanups.push(() => text.remove());
 		return;
 	}
 	let currentNodes: ChildNode[] = [];
@@ -501,6 +515,46 @@ export interface EachRow extends ListRow {
  */
 interface PlacedRow extends ListRow {
 	start: Comment;
+	/** Where it stood in the order last placed. -1 until it has been. */
+	position: number;
+}
+
+/**
+ * Which of `rows` can stay where they are while the others move around them:
+ * the longest run of rows already in the right order among themselves. Rows
+ * never placed are not in it.
+ *
+ * Comparing each row with its neighbour instead moved every row between two
+ * that were swapped, since each one's neighbour had just moved.
+ */
+function rowsInOrder(rows: readonly PlacedRow[]): ReadonlySet<PlacedRow> {
+	const placed = rows.filter((row) => row.position !== -1);
+	if (
+		placed.every(
+			(row, i) => i === 0 || (placed[i - 1]?.position ?? -1) < row.position,
+		)
+	) {
+		return new Set(placed);
+	}
+	/** `tails[n]`: the row ending the best run of n + 1 rows so far. */
+	const tails: PlacedRow[] = [];
+	const previous = new Map<PlacedRow, PlacedRow | undefined>();
+	for (const row of placed) {
+		let low = 0;
+		let high = tails.length;
+		while (low < high) {
+			const middle = (low + high) >> 1;
+			if ((tails[middle]?.position ?? -1) < row.position) low = middle + 1;
+			else high = middle;
+		}
+		previous.set(row, tails[low - 1]);
+		tails[low] = row;
+	}
+	const kept = new Set<PlacedRow>();
+	for (let row = tails.at(-1); row !== undefined; row = previous.get(row)) {
+		kept.add(row);
+	}
+	return kept;
 }
 
 /**
@@ -577,9 +631,36 @@ export function bindEach(
 		return out;
 	}
 
+	/** Put back any row that does not sit right before the one after it. */
+	function settle(ordered: readonly PlacedRow[], parent: Node): void {
+		let before: Node = end;
+		for (let r = ordered.length - 1; r >= 0; r--) {
+			const row = ordered[r];
+			if (row === undefined) continue;
+			let last: Node = row.start;
+			for (
+				let n = last.nextSibling;
+				n !== null && n !== end && !starts.has(n);
+				n = n.nextSibling
+			) {
+				last = n;
+			}
+			if (last.parentNode !== parent || last.nextSibling !== before) {
+				for (const n of nodesOf(row)) parent.insertBefore(n, before);
+			}
+			before = row.start;
+		}
+	}
+
 	function place(row: ListRow, start: Comment): PlacedRow {
 		starts.add(start);
-		return { item: row.item, index: row.index, cleanups: row.cleanups, start };
+		return {
+			item: row.item,
+			index: row.index,
+			cleanups: row.cleanups,
+			start,
+			position: -1,
+		};
 	}
 
 	/** Mark the adopted rows where the server put them. */
@@ -610,7 +691,10 @@ export function bindEach(
 			const adopted = placeAdopted(adopt(items, list, new Set()));
 			adopt = undefined;
 			rows = new Map();
-			for (const [i, row] of adopted.entries()) rows.set(keys[i], row);
+			for (const [i, row] of adopted.entries()) {
+				row.position = i;
+				rows.set(keys[i], row);
+			}
 			placed?.(adopted.map((row, i) => [keys[i], row.start]));
 			return;
 		}
@@ -619,6 +703,8 @@ export function bindEach(
 
 		const next = new Map<unknown, PlacedRow>();
 		const built: Array<{ row: PlacedRow; hooks: MountQueue }> = [];
+		/** Where the new rows wait: one fragment for those that follow each other. */
+		let waiting: DocumentFragment | undefined;
 		for (const [i, item] of items.entries()) {
 			const key = keys[i];
 			const kept = rows.get(key);
@@ -626,6 +712,7 @@ export function bindEach(
 				kept.item(item);
 				kept.index(i);
 				next.set(key, kept);
+				waiting = undefined;
 				continue;
 			}
 			const fresh: ListRow = {
@@ -646,7 +733,8 @@ export function bindEach(
 			// Held in a fragment until it is placed, so its nodes read the same
 			// way as a placed row's.
 			const start = doc.createComment("");
-			doc.createDocumentFragment().append(start, ...nodes);
+			waiting ??= doc.createDocumentFragment();
+			waiting.append(start, ...nodes);
 			const row = place(fresh, start);
 			next.set(key, row);
 			built.push({ row, hooks });
@@ -659,23 +747,32 @@ export function bindEach(
 		}
 		rows = next;
 
-		// Walk from the end so each row only has to sit right before the one
-		// after it: a row already there is left alone, so a list that kept its
-		// order moves nothing, and a row that moved is moved once.
+		// Walk from the end, so each row goes right before the one after it. The
+		// rows already in order are left alone, a row that moved is moved once,
+		// and new rows that follow each other go in together.
 		const parent = end.parentNode;
 		if (parent === null) return;
 		let before: Node = end;
 		const ordered = [...next.values()];
+		const still = rowsInOrder(ordered);
 		for (let r = ordered.length - 1; r >= 0; r--) {
 			const row = ordered[r];
 			if (row === undefined) continue;
-			const nodes = nodesOf(row);
-			const last = nodes[nodes.length - 1];
-			if (last?.parentNode !== parent || last.nextSibling !== before) {
-				for (const n of nodes) parent.insertBefore(n, before);
+			const holder = row.start.parentNode;
+			if (row.position === -1) {
+				// The last of its fragment, which brings those before it along.
+				if (holder !== null && holder !== parent) {
+					parent.insertBefore(holder, before);
+				}
+			} else if (holder !== parent || !still.has(row)) {
+				for (const n of nodesOf(row)) parent.insertBefore(n, before);
 			}
+			row.position = r;
 			before = row.start;
 		}
+		// Something else may have moved the rows since, a drag and drop library
+		// for one: where they were placed is then not where they are.
+		if (built.length < ordered.length) settle(ordered, parent);
 
 		placed?.(ordered.map((row, i) => [keys[i], row.start]));
 
