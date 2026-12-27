@@ -303,3 +303,13 @@ describe("aurora > reactive > a memo that runs again inside its own run", () => 
 		expect(seen).toEqual([1, 11, 19, 23]);
 	});
 });
+
+describe("aurora > reactive > an effect's callback", () => {
+	it("is not handed the computation that runs it", () => {
+		let self: unknown = "not run";
+		effect(function (this: unknown) {
+			self = this;
+		});
+		expect(self).toBeUndefined();
+	});
+});

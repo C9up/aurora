@@ -102,7 +102,7 @@ interface Computation {
 	/** Cleanups registered by its last run, run before the next and at disposal. */
 	cleanups: Array<() => void> | undefined;
 	/** Disposers of what its last run created, ended before the next run. */
-	readonly owned: Array<() => void>;
+	owned: Array<() => void> | undefined;
 	/**
 	 * How many computations it was created inside. A flush runs the shallower
 	 * first, so a parent that is about to dispose its child runs before it,
@@ -123,8 +123,8 @@ interface Computation {
 	 * since `current` was handed back when the inner one ended.
 	 */
 	reentered: boolean;
-	/** The body: an effect's callback, a memo's recomputation. */
-	readonly execute: (self: Computation) => void;
+	/** The body: an effect's callback, whose teardown it returns, or a memo's recomputation. */
+	readonly execute: EffectCallback;
 }
 
 // `undefined` entries are untrack() sentinels — a read while one is on
@@ -156,7 +156,27 @@ function activeObserver(): Computation | undefined {
  * ends. A computation's run sets its own; `undefined` at top level — no
  * scope, no auto-disposal.
  */
-let currentOwner: Array<() => void> | undefined;
+let currentOwner: Owner | undefined;
+
+/**
+ * @internal What owns the effects created while it is the ambient owner: the
+ * array their disposers go in, or something that makes one when it first has
+ * to. Most rows and most effects create none.
+ */
+export type Owner = Array<() => void> | OwnerScope;
+
+/** @internal See {@link Owner}. */
+export interface OwnerScope {
+	owned: Array<() => void> | undefined;
+}
+
+/** Have `end` run when the ambient owner ends. Nothing at top level. */
+function addOwned(end: () => void): void {
+	if (currentOwner === undefined) return;
+	if (Array.isArray(currentOwner)) currentOwner.push(end);
+	else if (currentOwner.owned === undefined) currentOwner.owned = [end];
+	else currentOwner.owned.push(end);
+}
 
 /**
  * @internal Swap the ambient owner, returning the previous one so the
@@ -164,9 +184,7 @@ let currentOwner: Array<() => void> | undefined;
  * memos a setup function creates, so they dispose at unmount instead of
  * keeping their signal subscriptions alive forever.
  */
-export function setOwner(
-	owner: Array<() => void> | undefined,
-): Array<() => void> | undefined {
+export function setOwner(owner: Owner | undefined): Owner | undefined {
 	const prev = currentOwner;
 	currentOwner = owner;
 	return prev;
@@ -271,11 +289,14 @@ function run(c: Computation): void {
 	if (nested) c.reentered = true;
 	c.active = true;
 	observerStack.push(c);
-	const prevOwner = setOwner(c.owned);
+	const prevOwner = setOwner(c);
 	const prevRunning = running;
 	running = c;
 	try {
-		c.execute(c);
+		// Taken off first: called on `c`, it would hand it out as `this`.
+		const { execute } = c;
+		const teardown = execute();
+		if (typeof teardown === "function") addCleanup(c, teardown);
 	} finally {
 		running = prevRunning;
 		setOwner(prevOwner);
@@ -329,14 +350,14 @@ function flushIfIdle(): void {
 
 function createComputation(
 	kind: "effect" | "memo",
-	execute: (self: Computation) => void,
+	execute: EffectCallback,
 ): Computation {
 	const c: Computation = {
 		kind,
 		firstSource: undefined,
 		lastSource: undefined,
 		cleanups: undefined,
-		owned: [],
+		owned: undefined,
 		depth: running === undefined ? 0 : running.depth + 1,
 		node: undefined,
 		state: CLEAN,
@@ -461,10 +482,7 @@ export function isSignal<T = unknown>(value: unknown): value is Signal<T> {
  * Writes made inside `fn` are applied once it returns, as in a `batch`.
  */
 export function effect(fn: EffectCallback): () => void {
-	const c = createComputation("effect", (self) => {
-		const teardown = fn();
-		if (typeof teardown === "function") addCleanup(self, teardown);
-	});
+	const c = createComputation("effect", fn);
 	batchDepth++;
 	try {
 		run(c);
@@ -475,7 +493,7 @@ export function effect(fn: EffectCallback): () => void {
 	// Register with the ambient owner (a component's setup scope, or the
 	// computation running now) so the effect is torn down when that scope
 	// ends. `memo()` registers the same way.
-	currentOwner?.push(stop);
+	addOwned(stop);
 	flushIfIdle();
 	return stop;
 }
@@ -489,7 +507,7 @@ export function effect(fn: EffectCallback): () => void {
  * runs untracked, so a listener a helper removed through it was never removed.
  */
 export function onDispose(fn: () => void): void {
-	currentOwner?.push(fn);
+	addOwned(fn);
 }
 
 /**
@@ -562,7 +580,7 @@ export function memo<T>(
 	const equals = options?.equals ?? Object.is;
 	// Filled by the first run, which happens below before anything can read.
 	let box: { value: T } | undefined;
-	const c = createComputation("memo", (self) => {
+	const c = createComputation("memo", () => {
 		const next = fn();
 		if (box === undefined) {
 			box = { value: next };
@@ -570,11 +588,11 @@ export function memo<T>(
 		}
 		if (equals(box.value, next)) return;
 		box.value = next;
-		if (self.node !== undefined) markReaders(self.node, DIRTY);
+		if (c.node !== undefined) markReaders(c.node, DIRTY);
 	});
 	const { node } = c;
 	run(c);
-	currentOwner?.push(() => dispose(c));
+	addOwned(() => dispose(c));
 	const read = (): T => {
 		if (c.state !== CLEAN) update(c);
 		if (node !== undefined) track(node);
@@ -601,8 +619,10 @@ function runCleanups(c: Computation): void {
 
 /** End what the computation's last run created. */
 function disposeOwned(c: Computation): void {
-	if (c.owned.length === 0) return;
-	for (const end of c.owned.splice(0, c.owned.length)) end();
+	const { owned } = c;
+	if (owned === undefined) return;
+	c.owned = undefined;
+	for (const end of owned) end();
 }
 
 /** Unsubscribe `c` from everything its last run read. */

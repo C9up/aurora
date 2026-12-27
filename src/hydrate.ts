@@ -41,19 +41,21 @@ import {
 	untrack,
 } from "./reactive.js";
 import {
+	addHook,
+	bindAttribute,
 	bindEach,
 	bindElementEffect,
 	bindsMotion,
 	type Disposer,
 	type EachRow,
 	eachNodes,
+	flushHooks,
 	type MountQueue,
 	mount,
 	ownedBy,
 	propertyWriter,
 	runMountHooks,
 	sameContent,
-	writeAttribute,
 	writeBooleanAttribute,
 } from "./render.js";
 import { probe } from "./rerenders.js";
@@ -238,7 +240,7 @@ function hydrateReactiveStructured(
 			// replaces. Left on the root's list, a surface hydrated here kept
 			// its subscription until the whole page unmounted — and the swap
 			// that removed its nodes never told it so.
-			const own: MountQueue = { hooks: [], flushed: queue.flushed };
+			const own: MountQueue = { hooks: undefined, flushed: queue.flushed };
 			const list = readEach(next);
 			if (list !== undefined) {
 				// A keyed list the accessor returned: adopt the server's rows in this
@@ -274,11 +276,7 @@ function hydrateReactiveStructured(
 			// returns nothing, because the real teardowns go to this slot.
 			// It marks the slot's queue flushed too, for a slot nested in it that
 			// swaps later (see render.ts).
-			const pending = own.hooks;
-			queue.hooks.push(() => {
-				own.flushed = true;
-				runMountHooks(pending.splice(0), localCleanups);
-			});
+			addHook(queue, () => flushHooks(own, localCleanups));
 			return;
 		}
 		probe.emit?.({ kind: "slot", target: end.parentElement ?? undefined });
@@ -315,7 +313,7 @@ function hydrateReactiveStructured(
 		// nodes until the insertion below, and a slot nested in it that saw
 		// `flushed = true` ran its `onMount` before anything reached the
 		// document (see `set()` in render.ts).
-		const own: MountQueue = { hooks: [], flushed: false };
+		const own: MountQueue = { hooks: undefined, flushed: false };
 		const fresh = renderValueToNodes(
 			next,
 			localCleanups,
@@ -326,16 +324,11 @@ function hydrateReactiveStructured(
 		if (queue.flushed) {
 			// After insertion, as at the root. The teardowns go to this slot's
 			// cleanups: the next swap must dispose what it replaces.
-			own.flushed = true;
-			runMountHooks(own.hooks.splice(0), localCleanups);
+			flushHooks(own, localCleanups);
 		} else {
 			// Still building the initial tree — the root's flush is coming, and
 			// it marks this queue flushed for the slots nested in it.
-			const pending = own.hooks;
-			queue.hooks.push(() => {
-				own.flushed = true;
-				runMountHooks(pending.splice(0), localCleanups);
-			});
+			addHook(queue, () => flushHooks(own, localCleanups));
 		}
 	};
 	const dispose = effect(() => {
@@ -576,7 +569,7 @@ function adoptEachRows(
 		};
 		// Its own owner: the list adopts inside its effect, which would end the
 		// row's effects at the next change of the array (see `ownedBy`).
-		const own: MountQueue = { hooks: [], flushed: queue.flushed };
+		const own: MountQueue = { hooks: undefined, flushed: queue.flushed };
 		const { count, merged, from, edges } = ownedBy(row.cleanups, () => {
 			const value = list.run(() => list.render(row.item, row.index));
 			const count = liveNodeCount(value);
@@ -592,11 +585,7 @@ function adoptEachRows(
 			}
 			return { count, merged, from: offset, edges };
 		});
-		const pending = own.hooks;
-		queue.hooks.push(() => {
-			own.flushed = true;
-			runMountHooks(pending.splice(0), row.cleanups);
-		});
+		addHook(queue, () => flushHooks(own, row.cleanups));
 		const start = unitStarts[from];
 		starts.push(
 			start === undefined || count === 0 ? undefined : start + (merged ? 1 : 0),
@@ -679,7 +668,7 @@ function hydrateRoot(
 	// Everything built after that point — a reactive slot swapping its content
 	// when data arrives — sees a queue nobody is going to drain for it, and
 	// runs its own hooks instead.
-	const queue: MountQueue = { hooks: [], flushed: false };
+	const queue: MountQueue = { hooks: undefined, flushed: false };
 	const markerCursor: MarkerCursor = {
 		pairs: collectMarkerPairs(container),
 		i: 0,
@@ -706,8 +695,8 @@ function hydrateRoot(
 		// page a slot replaced would hold that page in memory through their
 		// markers.
 		markerCursor.pairs = [];
-		runMountHooks(queue.hooks, cleanups);
-		queue.hooks.length = 0;
+		if (queue.hooks !== undefined) runMountHooks(queue.hooks, cleanups);
+		queue.hooks = undefined;
 		queue.flushed = true;
 	});
 	// The root is adopted: mount hooks have run and every effect is wired.
@@ -740,7 +729,7 @@ function hydrateTemplateResult(
 ): void {
 	const lifecycle = readComponentLifecycle(result);
 	if (lifecycle) {
-		for (const hook of lifecycle.mountHooks) queue.hooks.push(hook);
+		for (const hook of lifecycle.mountHooks) addHook(queue, hook);
 		for (const c of lifecycle.cleanups) cleanups.push(c);
 	}
 
@@ -1237,14 +1226,7 @@ function hydrateAttrSlot(
 	// Written only when it differs from what the element holds, so the first
 	// run leaves the attribute the server wrote alone.
 	if (isSignal(value) || typeof value === "function") {
-		bindElementEffect(
-			el,
-			"attribute",
-			slot.name,
-			() => readValue(value),
-			(v) => writeAttribute(el, slot.name, v),
-			cleanups,
-		);
+		bindAttribute(el, slot.name, value, cleanups);
 	}
 	// Static attrs need no hydration — SSR already wrote them, guarded.
 }

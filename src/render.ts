@@ -32,6 +32,7 @@ import {
 	effect,
 	isSignal,
 	memo,
+	type OwnerScope,
 	readValue,
 	type Signal,
 	setOwner,
@@ -68,8 +69,28 @@ export type { Disposer };
  * will run them" from "the root is done, run mine myself".
  */
 export interface MountQueue {
-	hooks: Array<EffectCallback>;
+	/** Made for the first hook: most of what is built has none. */
+	hooks: Array<EffectCallback> | undefined;
 	flushed: boolean;
+}
+
+/** @internal Have `hook` run when `queue` is flushed. */
+export function addHook(queue: MountQueue, hook: EffectCallback): void {
+	if (queue.hooks === undefined) queue.hooks = [hook];
+	else queue.hooks.push(hook);
+}
+
+/**
+ * @internal The content `queue` was filled for is in the document: run its
+ * hooks. Marked flushed first, so a slot nested in that content that swaps
+ * later runs its own.
+ */
+export function flushHooks(queue: MountQueue, cleanups: Disposer[]): void {
+	queue.flushed = true;
+	const { hooks } = queue;
+	if (hooks === undefined) return;
+	queue.hooks = undefined;
+	runMountHooks(hooks, cleanups);
 }
 
 /**
@@ -110,7 +131,7 @@ export function render(
 	container: Element | DocumentFragment,
 ): Disposer {
 	const cleanups: Disposer[] = [];
-	const queue: MountQueue = { hooks: [], flushed: false };
+	const queue: MountQueue = { hooks: undefined, flushed: false };
 
 	// Untracked, hooks included: a root is its own even when an effect renders
 	// it. An overlay renders its content into a portal from the effect that
@@ -134,8 +155,8 @@ export function render(
 		// `onMount` hooks fire after the fragment is live in the document so
 		// callbacks that measure / focus / observe see a real DOM. A returned
 		// cleanup function joins the unmount queue.
-		runMountHooks(queue.hooks, cleanups);
-		queue.hooks = [];
+		if (queue.hooks !== undefined) runMountHooks(queue.hooks, cleanups);
+		queue.hooks = undefined;
 		// From here on the root never flushes again, so a slot that mounts
 		// something later has to run its own hooks.
 		queue.flushed = true;
@@ -198,6 +219,20 @@ export function mount(
 	cleanups: Disposer[],
 	queue: MountQueue,
 ): Mounted {
+	const owned: ChildNode[] = [];
+	const content = buildTemplate(result, cleanups, queue, owned);
+	// A lone element has no slot beside it to add to what it is.
+	const nodes = isChildNode(content) ? owned : Array.from(content.childNodes);
+	return { content, nodes, owned };
+}
+
+/** What {@link mount} does, adding the nodes the template owns to `owned` when asked. */
+function buildTemplate(
+	result: TemplateResult,
+	cleanups: Disposer[],
+	queue: MountQueue,
+	owned?: ChildNode[],
+): DocumentFragment | Element {
 	const tpl = getTemplate(result.strings);
 	const { root, steps, targets } = tpl.walk;
 	// Imported, not cloned: a clone belongs to the template's inert document,
@@ -208,14 +243,15 @@ export function mount(
 		true,
 	);
 	// Before any slot puts its content in.
-	const owned = isChildNode(content)
-		? [content]
-		: Array.from(content.childNodes);
+	if (owned !== undefined) {
+		if (isChildNode(content)) owned.push(content);
+		else owned.push(...content.childNodes);
+	}
 
 	// Forward any component()-attached lifecycle from this result.
 	const lifecycle = readComponentLifecycle(result);
 	if (lifecycle) {
-		for (const hook of lifecycle.mountHooks) queue.hooks.push(hook);
+		for (const hook of lifecycle.mountHooks) addHook(queue, hook);
 		for (const c of lifecycle.cleanups) cleanups.push(c);
 	}
 
@@ -230,14 +266,15 @@ export function mount(
 	// template (`${Icon()}${label}`) used to resolve to the wrong node, or to
 	// none, and silently never bound. Fragments exist precisely so a component
 	// needs no wrapper element; they must not cost the slots that follow them.
-	const reached: Array<Node | null> = [content];
+	const reached = new Array<Node | null>(steps.length + 1);
+	reached[0] = content;
+	let at = 1;
 	for (const step of steps) {
 		// Fail-soft: a step off the child list leaves the slots past it without a
 		// node, which are skipped below, instead of crashing the whole render.
 		const from = reached[step < 0 ? ~step : step] ?? null;
-		reached.push(
-			from === null ? null : step < 0 ? from.nextSibling : from.firstChild,
-		);
+		reached[at++] =
+			from === null ? null : step < 0 ? from.nextSibling : from.firstChild;
 	}
 
 	for (let i = 0; i < tpl.slots.length; i++) {
@@ -300,9 +337,7 @@ export function mount(
 		}
 	}
 
-	// A lone element has no slot beside it to add to what it is.
-	const nodes = isChildNode(content) ? owned : Array.from(content.childNodes);
-	return { content, nodes, owned };
+	return content;
 }
 
 function applyElementSlot(
@@ -365,98 +400,14 @@ function applyTextSlot(
 		cleanups.push(() => text.remove());
 		return;
 	}
-	let currentNodes: ChildNode[] = [];
-	/** What the slot shows now, to leave it alone when the next value renders the same. */
-	let shown: { value: unknown } | undefined;
-	/** The text node it shows, when what it shows is one scalar: updated in place. */
-	let text: Text | undefined;
-	// Per-render disposers for whatever the slot currently shows. A
-	// reactive slot that swaps a nested TemplateResult for another must
-	// dispose the OLD subtree's effects + event listeners — otherwise
-	// they'd live in the shared `cleanups` array until the whole root
-	// disposes, leaking a stale subscription/listener on every branch
-	// change. We hand `localCleanups` (not `cleanups`) to the per-render
-	// mount and tear it down at the top of each `set()`.
-	let localCleanups: Disposer[] = [];
-
-	function disposeLocal(): void {
-		for (const d of localCleanups) d();
-		localCleanups = [];
-	}
-
-	function removeCurrent(): void {
-		for (const n of currentNodes) n.remove();
-		currentNodes = [];
-	}
-
-	function set(newValue: unknown): void {
-		const rerun = shown !== undefined;
-		// An effect re-runs when anything it read changed, not only when its
-		// result did: a value that renders exactly as the one shown is left
-		// alone, its nodes, focus and state included.
-		if (shown !== undefined && sameContent(shown.value, newValue)) return;
-		shown = { value: newValue };
-		if (rerun) {
-			probe.emit?.({
-				kind: "slot",
-				target: anchor.parentElement ?? undefined,
-				hint: Array.isArray(newValue) ? ARRAY_HINT : undefined,
-			});
-		}
-		if (text !== undefined && isScalar(newValue)) {
-			text.data = String(newValue);
-			return;
-		}
-		text = undefined;
-		disposeLocal();
-		removeCurrent();
-		// This render's hooks are collected apart from the shared queue,
-		// whichever phase we are in, because their TEARDOWNS belong to this
-		// slot: the next swap must dispose what it replaces. Left on the root's
-		// list, a component mounted per row kept its subscription until the
-		// whole page unmounted.
-		//
-		// Never flushed while it is being built, even long after the root's
-		// flush: the content sits in a detached fragment until the insertion
-		// below. Inheriting `flushed = true` there made a slot NESTED in the new
-		// content run its components' `onMount` at once, before any of it was in
-		// the document — `querySelector` found nothing, a measurement read 0.
-		// Deferred to this queue instead, they run after the insertion.
-		const own: MountQueue = { hooks: [], flushed: false };
-		const { nodes, owned } = renderValueIntoNodes(newValue, localCleanups, own);
-		const parent = anchor.parentNode;
-		if (!parent) return;
-		for (const n of nodes) parent.insertBefore(n, anchor);
-		currentNodes = owned;
-		const only = owned[0];
-		if (owned.length === 1 && isScalar(newValue) && only instanceof Text) {
-			text = only;
-		}
-		if (queue.flushed) {
-			// After insertion, exactly as at the root: an `onMount` that
-			// measures, focuses or observes has to see a live node. Marked
-			// first, so a slot nested here that swaps later runs its own hooks.
-			own.flushed = true;
-			runMountHooks(own.hooks.splice(0), localCleanups);
-			return;
-		}
-		// Still building the initial tree: the nodes are in a detached
-		// fragment, so defer to the root's flush. One wrapper carries them, and
-		// it returns nothing — the real teardowns go to `localCleanups`, not to
-		// the root.
-		//
-		// The wrapper also marks this render's queue flushed. A slot nested in
-		// it holds that queue, and when it swaps its content later it has to
-		// know the flush already happened — left `false`, its hooks were pushed
-		// onto a list nobody would drain again, and a component it built never
-		// ran its `onMount`.
-		const pending = own.hooks;
-		queue.hooks.push(() => {
-			own.flushed = true;
-			runMountHooks(pending.splice(0), localCleanups);
-		});
-	}
-
+	const slot: ShownSlot = {
+		anchor,
+		queue,
+		shown: NOT_SHOWN,
+		text: undefined,
+		nodes: undefined,
+		cleanups: undefined,
+	};
 	if (isSignal(value) || typeof value === "function") {
 		const dispose = effect(() => {
 			// Only the accessor is a dependency of the slot. What showing its
@@ -464,24 +415,132 @@ function applyTextSlot(
 			// component, as a list's rows own theirs (see `bindEach`): tracked
 			// here, it rebuilt everything the slot held each time it changed.
 			const next = readValue(value);
-			untrack(() => set(next));
+			// A first text runs nothing that could read a signal.
+			if (slot.shown === NOT_SHOWN && isScalar(next)) showText(slot, next);
+			else untrack(() => show(slot, next));
 		});
 		// Root disposal tears down the slot's own effect AND whatever
 		// subtree is currently mounted.
 		cleanups.push(() => {
 			dispose();
-			disposeLocal();
-			removeCurrent();
+			empty(slot);
 		});
 	} else {
-		set(value);
+		show(slot, value);
 		// Static value never re-runs, but its subtree (e.g. a one-shot
 		// nested template) still needs to be disposed with the root.
-		cleanups.push(() => {
-			disposeLocal();
-			removeCurrent();
+		cleanups.push(() => empty(slot));
+	}
+}
+
+/** What {@link ShownSlot.shown} holds before the first value: no value is it. */
+const NOT_SHOWN = Symbol("not shown");
+
+/** A text slot whose content can be replaced, and what it shows now. */
+interface ShownSlot {
+	readonly anchor: Comment;
+	/** The queue of the tree the slot is in. */
+	readonly queue: MountQueue;
+	/** The value it shows, to leave it alone when the next one renders the same. */
+	shown: unknown;
+	/** The text node it shows, when what it shows is one scalar: updated in place. */
+	text: Text | undefined;
+	/** The other nodes it shows and owns (see {@link Mounted}). */
+	nodes: ChildNode[] | undefined;
+	/**
+	 * Disposers of what it shows. A slot that swaps a nested template for
+	 * another must dispose the OLD subtree's effects and event listeners: in
+	 * the shared `cleanups` they would live until the whole root goes, a stale
+	 * subscription leaked on every branch change.
+	 */
+	cleanups: Disposer[] | undefined;
+}
+
+/** Dispose what `slot` shows and take it out. */
+function empty(slot: ShownSlot): void {
+	const { cleanups, nodes, text } = slot;
+	slot.cleanups = undefined;
+	if (cleanups !== undefined) for (const d of cleanups) d();
+	slot.nodes = undefined;
+	slot.text = undefined;
+	text?.remove();
+	if (nodes !== undefined) for (const n of nodes) n.remove();
+}
+
+/** Show one text in an empty slot: nothing to dispose, no hook to run. */
+function showText(slot: ShownSlot, value: unknown): void {
+	slot.shown = value;
+	const parent = slot.anchor.parentNode;
+	if (parent === null) return;
+	slot.text = document.createTextNode(String(value));
+	parent.insertBefore(slot.text, slot.anchor);
+}
+
+function show(slot: ShownSlot, value: unknown): void {
+	const { anchor, queue } = slot;
+	if (slot.shown !== NOT_SHOWN) {
+		// An effect re-runs when anything it read changed, not only when its
+		// result did: a value that renders exactly as the one shown is left
+		// alone, its nodes, focus and state included.
+		if (sameContent(slot.shown, value)) return;
+		probe.emit?.({
+			kind: "slot",
+			target: anchor.parentElement ?? undefined,
+			hint: Array.isArray(value) ? ARRAY_HINT : undefined,
 		});
 	}
+	slot.shown = value;
+	if (isScalar(value)) {
+		if (slot.text !== undefined) {
+			slot.text.data = String(value);
+			return;
+		}
+		empty(slot);
+		showText(slot, value);
+		return;
+	}
+	empty(slot);
+	if (rendersNothing(value)) return;
+	// This render's hooks are collected apart from the shared queue,
+	// whichever phase we are in, because their TEARDOWNS belong to this
+	// slot: the next swap must dispose what it replaces. Left on the root's
+	// list, a component mounted per row kept its subscription until the
+	// whole page unmounted.
+	//
+	// Never flushed while it is being built, even long after the root's
+	// flush: the content sits in a detached fragment until the insertion
+	// below. Inheriting `flushed = true` there made a slot NESTED in the new
+	// content run its components' `onMount` at once, before any of it was in
+	// the document — `querySelector` found nothing, a measurement read 0.
+	// Deferred to this queue instead, they run after the insertion.
+	const own: MountQueue = { hooks: undefined, flushed: false };
+	const cleanups: Disposer[] = [];
+	slot.cleanups = cleanups;
+	const { nodes, owned } = renderValueIntoNodes(value, cleanups, own);
+	const parent = anchor.parentNode;
+	if (!parent) return;
+	for (const n of nodes) parent.insertBefore(n, anchor);
+	slot.nodes = owned;
+	if (queue.flushed) {
+		// After insertion, exactly as at the root: an `onMount` that
+		// measures, focuses or observes has to see a live node.
+		flushHooks(own, cleanups);
+		return;
+	}
+	// Still building the initial tree: the nodes are in a detached
+	// fragment, so defer to the root's flush. One wrapper carries them, and
+	// it returns nothing — the real teardowns go to this render's own, not to
+	// the root.
+	//
+	// It is needed without a hook too, to mark this render's queue flushed. A
+	// slot nested in it holds that queue, and when it swaps its content later
+	// it has to know the flush already happened — left `false`, its hooks were
+	// pushed onto a list nobody would drain again, and a component it built
+	// never ran its `onMount`.
+	addHook(queue, () => {
+		slot.cleanups ??= [];
+		flushHooks(own, slot.cleanups);
+	});
 }
 
 /** One row of a keyed list: the accessors it was built with, and its teardowns. */
@@ -501,8 +560,12 @@ export interface EachRow extends ListRow {
 /**
  * A row in place in its list. It keeps no node list: one would hold on to
  * nodes its content has replaced since.
+ *
+ * It is also the queue its content's hooks wait in, and the owner of the
+ * effects created while it is built: a list makes thousands of rows, and an
+ * object for each of the three was much of what a row cost.
  */
-interface PlacedRow extends ListRow {
+interface PlacedRow extends ListRow, MountQueue, OwnerScope {
 	/** The row's element when it is only that, else the marker its nodes follow. */
 	start: ChildNode;
 	/** Whether `start` is the whole row: nothing can come to stand beside it. */
@@ -709,17 +772,69 @@ export function bindEach(
 		}
 	}
 
-	function place(row: ListRow, start: ChildNode, lone: boolean): PlacedRow {
-		starts.add(start);
-		return {
-			item: row.item,
-			index: row.index,
-			cleanups: row.cleanups,
-			start,
-			lone,
-			position: -1,
+	/** The row being built, for `renderRow`: one function serves every row. */
+	let building: PlacedRow | undefined;
+	/** Where a row starts until it is built. */
+	const unbuilt = doc.createComment("");
+
+	function renderRow(): Node | readonly ChildNode[] {
+		const row = building;
+		if (row === undefined) return [];
+		const value = list.render(row.item, row.index);
+		return isTemplateResult(value)
+			? buildTemplate(value, row.cleanups, row)
+			: build(value, row.cleanups, row);
+	}
+
+	/**
+	 * Build a new row at the end of `waiting`, a fragment that holds it until it
+	 * is placed: its nodes then read the same way as a placed row's.
+	 *
+	 * Its hooks are its own, like a swapped slot's: their teardowns go when the
+	 * row goes, not when the page does. Not flushed while it is built, since a
+	 * slot nested in it must wait for the row to be placed (see `show`).
+	 *
+	 * Its effects are its own too: the list builds it inside its own effect,
+	 * which ends what its run created when it runs again.
+	 */
+	function buildRow(
+		item: unknown,
+		index: number,
+		waiting: DocumentFragment,
+	): PlacedRow {
+		const row: PlacedRow = {
+			item: signal(item),
+			index: signal(index),
+			cleanups: [],
+			owned: undefined,
+			hooks: undefined,
+			flushed: false,
+			start: unbuilt,
+			lone: false,
+			position: index,
 			placed: false,
 		};
+		const previousOwner = setOwner(row);
+		const previousRow = building;
+		building = row;
+		let content: Node | readonly ChildNode[];
+		try {
+			content = list.run(renderRow);
+		} finally {
+			building = previousRow;
+			setOwner(previousOwner);
+		}
+		if (content instanceof Element) {
+			row.start = content;
+			row.lone = true;
+		} else {
+			row.start = doc.createComment("");
+			waiting.appendChild(row.start);
+		}
+		if (content instanceof Node) waiting.appendChild(content);
+		else for (const n of content) waiting.appendChild(n);
+		starts.add(row.start);
+		return row;
 	}
 
 	/** Say where each adopted row starts among the server's nodes. */
@@ -737,7 +852,19 @@ export function bindEach(
 				const next = head ?? before;
 				(next.parentNode ?? parent)?.insertBefore(start, next);
 			}
-			placed.push(place(row, start, row.lone && head !== undefined));
+			starts.add(start);
+			placed.push({
+				item: row.item,
+				index: row.index,
+				cleanups: row.cleanups,
+				owned: undefined,
+				hooks: undefined,
+				flushed: true,
+				start,
+				lone: row.lone && head !== undefined,
+				position: r,
+				placed: true,
+			});
 			before = start;
 		}
 		return placed.reverse();
@@ -776,8 +903,6 @@ export function bindEach(
 			adopt = undefined;
 			orderKeys = keys;
 			for (const [i, row] of order.entries()) {
-				row.position = i;
-				row.placed = true;
 				rows.set(keys[i], row);
 			}
 			placed?.(order.map((row, i) => [keys[i], row.start]));
@@ -789,8 +914,7 @@ export function bindEach(
 		const ordered: PlacedRow[] = [];
 		/** Rows that stay, among those between: the others there have left. */
 		const staying = new Set<PlacedRow>();
-		const built: Array<{ key: unknown; row: PlacedRow; hooks: MountQueue }> =
-			[];
+		const built: PlacedRow[] = [];
 		/** Where the new rows wait: one fragment for those that follow each other. */
 		let waiting: DocumentFragment | undefined;
 		for (const [i, item] of items.entries()) {
@@ -809,43 +933,10 @@ export function bindEach(
 				waiting = undefined;
 				continue;
 			}
-			const fresh: ListRow = {
-				item: signal(item),
-				index: signal(i),
-				cleanups: [],
-			};
-			// A row's hooks are its own, like a swapped slot's: their teardowns
-			// go when the row goes, not when the page does. Not flushed while it
-			// is built: the row sits in a fragment until it is placed below, and
-			// a slot nested in it must wait for that (see `set()` in applyTextSlot).
-			const hooks: MountQueue = { hooks: [], flushed: false };
-			const content = ownedBy(fresh.cleanups, () =>
-				list.run(() => {
-					const value = list.render(fresh.item, fresh.index);
-					if (!isTemplateResult(value)) {
-						return build(value, fresh.cleanups, hooks);
-					}
-					const mounted = mount(value, fresh.cleanups, hooks);
-					return isElementNode(mounted.content)
-						? mounted.content
-						: mounted.nodes;
-				}),
-			);
-			// Held in a fragment until it is placed, so its nodes read the same
-			// way as a placed row's.
 			waiting ??= doc.createDocumentFragment();
-			let row: PlacedRow;
-			if (content instanceof Node) {
-				waiting.appendChild(content);
-				row = place(fresh, content, true);
-			} else {
-				const start = doc.createComment("");
-				waiting.appendChild(start);
-				for (const n of content) waiting.appendChild(n);
-				row = place(fresh, start, false);
-			}
+			const row = buildRow(item, i, waiting);
 			ordered.push(row);
-			built.push({ key: keys[i], row, hooks });
+			built.push(row);
 		}
 		if (order.length > 0 && built.length === count) {
 			// None stays.
@@ -859,7 +950,7 @@ export function bindEach(
 				rows.delete(orderKeys[i]);
 			}
 		}
-		for (const { key, row } of built) rows.set(key, row);
+		for (const row of built) rows.set(keys[row.position], row);
 		order = ordered;
 		orderKeys = keys;
 
@@ -875,23 +966,17 @@ export function bindEach(
 				settle(here, parent);
 			}
 		}
-		for (const { row } of built) row.placed = true;
+		for (const row of built) row.placed = true;
 
 		placed?.(ordered.map((row, i) => [keys[i], row.start]));
 
-		for (const { row, hooks } of built) {
-			if (queue.flushed) {
-				hooks.flushed = true;
-				runMountHooks(hooks.hooks.splice(0), row.cleanups);
-				continue;
-			}
-			// Still building the initial tree: the root's flush runs them.
-			const pending = hooks.hooks;
-			queue.hooks.push(() => {
-				hooks.flushed = true;
-				runMountHooks(pending.splice(0), row.cleanups);
-			});
-		}
+		if (built.length === 0) return;
+		const flushRows = (): void => {
+			for (const row of built) flushHooks(row, row.cleanups);
+		};
+		// Still building the initial tree: the root's flush runs them.
+		if (queue.flushed) flushRows();
+		else addHook(queue, flushRows);
 	}
 
 	/**
@@ -1015,7 +1100,7 @@ function whenMounted(
 		runMountHooks([hook], cleanups);
 		return;
 	}
-	queue.hooks.push(hook);
+	addHook(queue, hook);
 }
 
 /**
@@ -1297,7 +1382,11 @@ export function ownedBy<T>(cleanups: Disposer[], fn: () => T): T {
 	}
 }
 
-function disposeRow(row: ListRow): void {
+/** What the row created ends before what it shows. */
+function disposeRow(row: PlacedRow): void {
+	const { owned } = row;
+	row.owned = undefined;
+	if (owned !== undefined) for (const end of owned) end();
 	for (const d of row.cleanups.splice(0)) d();
 }
 
@@ -1474,6 +1563,28 @@ export function bindElementEffect(
 }
 
 /**
+ * @internal {@link bindElementEffect} for a plain attribute, the binding most
+ * templates have, with one function instead of three.
+ */
+export function bindAttribute(
+	el: Element,
+	name: string,
+	value: unknown,
+	cleanups: Disposer[],
+): void {
+	let first = true;
+	cleanups.push(
+		effect(() => {
+			const wrote = writeAttribute(el, name, readValue(value));
+			if (!first && wrote) {
+				probe.emit?.({ kind: "attribute", target: el, name });
+			}
+			first = false;
+		}),
+	);
+}
+
+/**
  * @internal A `.prop` writer that skips a value equal to the one it wrote
  * last. Compared with what it wrote, not with what the element holds: a
  * `.value` the user typed over is the user's until the bound value changes,
@@ -1554,18 +1665,10 @@ function applyAttrSlot(
 	cleanups: Disposer[],
 ): void {
 	if (bindsMotion(slot, el, value, cleanups)) return;
-	const write = (v: unknown): boolean => writeAttribute(el, slot.name, v);
 	if (isSignal(value) || typeof value === "function") {
-		bindElementEffect(
-			el,
-			"attribute",
-			slot.name,
-			() => readValue(value),
-			write,
-			cleanups,
-		);
+		bindAttribute(el, slot.name, value, cleanups);
 	} else {
-		write(value);
+		writeAttribute(el, slot.name, value);
 	}
 }
 

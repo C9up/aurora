@@ -38,6 +38,16 @@ describe("aurora > errors", () => {
 		expect(error.message).toBe("[aurora] boom");
 	});
 
+	it("puts a detail in its message as it is, whatever characters it holds", () => {
+		// `$&` and `$1` mean something in a replacement string.
+		expect(new errors.E_AURORA_INTERNAL(["$& $1 %s"]).message).toBe(
+			"[aurora] $& $1 %s",
+		);
+		expect(new errors.E_AURORA_ILLEGAL_PAGE_NAME(['a"b']).message).toBe(
+			'[aurora] illegal page name: "a\\"b"',
+		);
+	});
+
 	it("maps a refused live session to 503", () => {
 		const error = new errors.E_AURORA_LIVE_SESSION_LIMIT([3, "Counter"]);
 		expect(error.status).toBe(503);
