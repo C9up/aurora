@@ -522,20 +522,27 @@ interface PlacedRow extends ListRow {
 /**
  * Which of `rows` can stay where they are while the others move around them:
  * the longest run of rows already in the right order among themselves. Rows
- * never placed are not in it.
+ * never placed are not in it. Undefined when all can stay, which is what most
+ * updates find: a row added, removed or changed moves no other.
  *
  * Comparing each row with its neighbour instead moved every row between two
  * that were swapped, since each one's neighbour had just moved.
  */
-function rowsInOrder(rows: readonly PlacedRow[]): ReadonlySet<PlacedRow> {
-	const placed = rows.filter((row) => row.position !== -1);
-	if (
-		placed.every(
-			(row, i) => i === 0 || (placed[i - 1]?.position ?? -1) < row.position,
-		)
-	) {
-		return new Set(placed);
+function rowsInOrder(
+	rows: readonly PlacedRow[],
+): ReadonlySet<PlacedRow> | undefined {
+	let last = -1;
+	let ordered = true;
+	for (const { position } of rows) {
+		if (position === -1) continue;
+		if (position < last) {
+			ordered = false;
+			break;
+		}
+		last = position;
 	}
+	if (ordered) return undefined;
+	const placed = rows.filter((row) => row.position !== -1);
 	/** `tails[n]`: the row ending the best run of n + 1 rows so far. */
 	const tails: PlacedRow[] = [];
 	const previous = new Map<PlacedRow, PlacedRow | undefined>();
@@ -764,7 +771,7 @@ export function bindEach(
 				if (holder !== null && holder !== parent) {
 					parent.insertBefore(holder, before);
 				}
-			} else if (holder !== parent || !still.has(row)) {
+			} else if (holder !== parent || still?.has(row) === false) {
 				for (const n of nodesOf(row)) parent.insertBefore(n, before);
 			}
 			row.position = r;
