@@ -537,6 +537,24 @@ describe("aurora > each > what a reorder touches", () => {
 		stop();
 	});
 
+	it("refuses a key given twice among what changed, then updates again", () => {
+		const host = document.createElement("div");
+		const rows = signal(five);
+		const stop = render(list(rows), host);
+		const [a, b, c, d, e] = five;
+		if (!a || !b || !c || !d || !e) throw new Error("five rows");
+		const added = { ...a, id: 6 };
+		// A row that stays, moved and given twice; then a new one given twice.
+		expect(() => rows([a, d, c, d, e])).toThrow(errors.E_AURORA_DUPLICATE_KEY);
+		expect(() => rows([a, added, added, e])).toThrow(
+			errors.E_AURORA_DUPLICATE_KEY,
+		);
+		expect(ids(host)).toBe("12345");
+		rows([a, d, c, b, added, e]);
+		expect(ids(host)).toBe("143265");
+		stop();
+	});
+
 	it("keeps the list as it was when a row fails to render", () => {
 		const host = document.createElement("div");
 		const rows = signal(five);

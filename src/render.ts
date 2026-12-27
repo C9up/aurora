@@ -615,6 +615,8 @@ interface PlacedRow extends ListRow, MountQueue, OwnerScope {
 	position: number;
 	/** Has it been put in the list's parent? Not while it waits in a fragment. */
 	placed: boolean;
+	/** The last update that kept it, to tell it from the rows that left. */
+	pass: number;
 }
 
 /**
@@ -623,41 +625,59 @@ interface PlacedRow extends ListRow, MountQueue, OwnerScope {
  * never placed are not in it. Undefined when all can stay, which is what most
  * updates find: a row added, removed or changed moves no other.
  *
+ * Looks at the rows from `from` to `to`, and answers in that order: 1 for a row
+ * that stays, 0 for one to move.
+ *
  * Comparing each row with its neighbour instead moved every row between two
  * that were swapped, since each one's neighbour had just moved.
  */
 function rowsInOrder(
 	rows: readonly PlacedRow[],
-): ReadonlySet<PlacedRow> | undefined {
+	from: number,
+	to: number,
+): Uint8Array | undefined {
 	let last = -1;
 	let ordered = true;
-	for (const { position, placed } of rows) {
-		if (!placed) continue;
-		if (position < last) {
+	for (let r = from; r < to; r++) {
+		const row = rows[r];
+		if (row === undefined || !row.placed) continue;
+		if (row.position < last) {
 			ordered = false;
 			break;
 		}
-		last = position;
+		last = row.position;
 	}
 	if (ordered) return undefined;
-	const placed = rows.filter((row) => row.placed);
-	/** `tails[n]`: the row ending the best run of n + 1 rows so far. */
-	const tails: PlacedRow[] = [];
-	const previous = new Map<PlacedRow, PlacedRow | undefined>();
-	for (const row of placed) {
-		let low = 0;
-		let high = tails.length;
-		while (low < high) {
-			const middle = (low + high) >> 1;
-			if ((tails[middle]?.position ?? -1) < row.position) low = middle + 1;
-			else high = middle;
+	const count = to - from;
+	/** `tails[n]`: the row ending the best run of n + 1 rows so far, and its position. */
+	const tails = new Int32Array(count);
+	const positions = new Int32Array(count);
+	/** The row before each in its run, -1 for none. */
+	const previous = new Int32Array(count);
+	let length = 0;
+	for (let i = 0; i < count; i++) {
+		const row = rows[from + i];
+		if (row === undefined || !row.placed) continue;
+		const { position } = row;
+		let low = length;
+		// Most rows follow the best run so far: nothing to look for.
+		if (length > 0 && (positions[length - 1] ?? -1) >= position) {
+			low = 0;
+			let high = length - 1;
+			while (low < high) {
+				const middle = (low + high) >> 1;
+				if ((positions[middle] ?? -1) < position) low = middle + 1;
+				else high = middle;
+			}
 		}
-		previous.set(row, tails[low - 1]);
-		tails[low] = row;
+		previous[i] = low === 0 ? -1 : (tails[low - 1] ?? -1);
+		tails[low] = i;
+		positions[low] = position;
+		if (low === length) length++;
 	}
-	const kept = new Set<PlacedRow>();
-	for (let row = tails.at(-1); row !== undefined; row = previous.get(row)) {
-		kept.add(row);
+	const kept = new Uint8Array(count);
+	for (let i = tails[length - 1] ?? -1; i >= 0; i = previous[i] ?? -1) {
+		kept[i] = 1;
 	}
 	return kept;
 }
@@ -730,6 +750,8 @@ export function bindEach(
 	/** Where each row starts: a row's nodes stop where the next one's begin. */
 	const starts = new Set<Node>();
 	let adopting = adopt !== undefined;
+	/** Which update runs: a row it keeps is stamped with it. */
+	let pass = 0;
 
 	/** A row's nodes as they stand now, the one it starts at first. */
 	function nodesOf(row: PlacedRow): ChildNode[] {
@@ -854,6 +876,7 @@ export function bindEach(
 			lone: false,
 			position: index,
 			placed: false,
+			pass: 0,
 		};
 		const previousOwner = setOwner(row);
 		const previousRow = building;
@@ -905,6 +928,7 @@ export function bindEach(
 				lone: row.lone && head !== undefined,
 				position: r,
 				placed: true,
+				pass: 0,
 			});
 			before = start;
 		}
@@ -927,16 +951,31 @@ export function bindEach(
 			tail++;
 		}
 		const oldEnd = order.length - tail;
-		const between = keys.slice(head, count - tail);
-		if (
-			new Set(between).size !== between.length ||
-			between.some((key) => {
-				const at = rows.get(key)?.position;
-				return at !== undefined && (at < head || at >= oldEnd);
-			})
-		) {
-			const duplicate = keys.find((key, i) => keys.indexOf(key) !== i);
-			throw new E_AURORA_DUPLICATE_KEY([String(duplicate)]);
+		const newEnd = count - tail;
+		pass++;
+		/** The rows that stay among those between, by place. */
+		const found: Array<PlacedRow | undefined> = [];
+		/** The keys that have no row yet. */
+		let fresh: Set<unknown> | undefined;
+		for (let i = head; i < newEnd; i++) {
+			const key = keys[i];
+			const row =
+				i < oldEnd && Object.is(key, orderKeys[i]) ? order[i] : rows.get(key);
+			found.push(row);
+			let twice: boolean;
+			if (row === undefined) {
+				fresh ??= new Set();
+				twice = fresh.has(key);
+				fresh.add(key);
+			} else {
+				twice =
+					row.pass === pass || row.position < head || row.position >= oldEnd;
+				row.pass = pass;
+			}
+			if (twice) {
+				const duplicate = keys.find((key, i) => keys.indexOf(key) !== i);
+				throw new E_AURORA_DUPLICATE_KEY([String(duplicate)]);
+			}
 		}
 		if (adopting && adopt !== undefined) {
 			adopting = false;
@@ -953,24 +992,21 @@ export function bindEach(
 		probe.emit?.({ kind: "list", target: end.parentElement ?? undefined });
 
 		const ordered: PlacedRow[] = [];
-		/** Rows that stay, among those between: the others there have left. */
-		const staying = new Set<PlacedRow>();
 		const built: PlacedRow[] = [];
 		/** Where the new rows wait: one fragment for those that follow each other. */
 		let waiting: DocumentFragment | undefined;
-		for (const [i, item] of items.entries()) {
-			const isHead = i < head;
-			const isTail = i >= count - tail;
-			const kept = isHead
-				? order[i]
-				: isTail
-					? order[i - count + order.length]
-					: rows.get(keys[i]);
+		for (let i = 0; i < count; i++) {
+			const item = items[i];
+			const kept =
+				i < head
+					? order[i]
+					: i < newEnd
+						? found[i - head]
+						: order[i - count + order.length];
 			if (kept !== undefined) {
 				kept.item(item);
 				kept.index(i);
 				ordered.push(kept);
-				if (!isHead && !isTail) staying.add(kept);
 				waiting = undefined;
 				continue;
 			}
@@ -985,7 +1021,7 @@ export function bindEach(
 		} else {
 			for (let i = head; i < oldEnd; i++) {
 				const row = order[i];
-				if (row === undefined || staying.has(row)) continue;
+				if (row === undefined || row.pass === pass) continue;
 				disposeRow(row);
 				takeOut(row);
 				rows.delete(orderKeys[i]);
@@ -996,8 +1032,11 @@ export function bindEach(
 		orderKeys = keys;
 
 		const parent = end.parentNode;
-		if (parent !== null) arrange(ordered, parent, head, count - tail);
-		for (const [i, row] of ordered.entries()) row.position = i;
+		if (parent !== null) arrange(ordered, parent, head, newEnd);
+		for (let i = 0; i < count; i++) {
+			const row = ordered[i];
+			if (row !== undefined) row.position = i;
+		}
 		if (parent === null) return;
 		// Something else may have moved the rows since, a drag and drop library
 		// for one: where they were placed is then not where they are.
@@ -1040,9 +1079,7 @@ export function bindEach(
 			from = 0;
 			to = ordered.length;
 		}
-		const still = rowsInOrder(
-			to - from === ordered.length ? ordered : ordered.slice(from, to),
-		);
+		const still = rowsInOrder(ordered, from, to);
 		for (let r = to - 1; r >= from; r--) {
 			const row = ordered[r];
 			if (row === undefined) continue;
@@ -1052,12 +1089,15 @@ export function bindEach(
 				if (holder !== parent && holder instanceof DocumentFragment) {
 					parent.insertBefore(holder, before);
 				}
-			} else if (isAway(row, parent)) {
-				continue;
-			} else if (holder !== parent || still?.has(row) === false) {
+				if (row.start.parentNode !== parent) continue;
+			} else if (holder !== parent) {
+				// Something else took it out: see `isAway`.
+				if (row.lone) continue;
+				for (const n of nodesOf(row)) parent.insertBefore(n, before);
+			} else if (still?.[r - from] === 0) {
 				for (const n of nodesOf(row)) parent.insertBefore(n, before);
 			}
-			if (row.start.parentNode === parent) before = row.start;
+			before = row.start;
 		}
 	}
 

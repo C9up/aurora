@@ -127,9 +127,13 @@ interface Computation {
 	readonly execute: EffectCallback;
 }
 
-// `undefined` entries are untrack() sentinels — a read while one is on
-// top sees "no active observer" and registers no dependency.
-const observerStack: Array<Computation | undefined> = [];
+/**
+ * What a read subscribes: the computation running now, or nothing at top level
+ * and inside `untrack()`. Whoever changes it puts back what it found. Not a
+ * stack: reading the top of an empty one, `stack[-1]`, was half of what a
+ * signal read outside any computation cost.
+ */
+let observer: Computation | undefined;
 
 /** The computation running now, tracked or not: it owns what is created. */
 let running: Computation | undefined;
@@ -144,10 +148,6 @@ let queue: Computation[] = [];
  * loop that will not settle. Generous: a real page settles in a few hundred.
  */
 const MAX_RUNS_PER_FLUSH = 100_000;
-
-function activeObserver(): Computation | undefined {
-	return observerStack[observerStack.length - 1];
-}
 
 /**
  * Ambient disposal owner. A non-reactive scope (e.g. a component's setup
@@ -192,7 +192,7 @@ export function setOwner(owner: Owner | undefined): Owner | undefined {
 
 /** Register `dep` as read by the observer running now, if one tracks. */
 function track(dep: Dependency): void {
-	const obs = activeObserver();
+	const obs = observer;
 	if (obs === undefined || obs.disposed) return;
 	const outer = dep.current;
 	if (outer !== undefined && outer.reader === obs) return;
@@ -288,7 +288,8 @@ function run(c: Computation): void {
 	const nested = c.active;
 	if (nested) c.reentered = true;
 	c.active = true;
-	observerStack.push(c);
+	const prevObserver = observer;
+	observer = c;
 	const prevOwner = setOwner(c);
 	const prevRunning = running;
 	running = c;
@@ -300,7 +301,7 @@ function run(c: Computation): void {
 	} finally {
 		running = prevRunning;
 		setOwner(prevOwner);
-		observerStack.pop();
+		observer = prevObserver;
 		for (let link = c.firstSource; link !== undefined; link = link.nextSource) {
 			release(link);
 		}
@@ -398,7 +399,7 @@ export function signal<T>(
 
 	function accessor(...args: [] | [T] | [(prev: T) => T]): T | undefined {
 		if (args.length === 0) {
-			if (activeObserver() !== undefined) {
+			if (observer !== undefined) {
 				node ??= createDependency(undefined);
 				track(node);
 			}
@@ -441,12 +442,12 @@ function isUpdater<T>(arg: T | ((prev: T) => T)): arg is (prev: T) => T {
  */
 export function observerCount(sig: object): number {
 	if (!isSignal(sig)) return -1;
-	const observer = createComputation("effect", () => {
+	const reader = createComputation("effect", () => {
 		sig();
 	});
-	run(observer);
-	const node = observer.firstSource?.dep;
-	dispose(observer);
+	run(reader);
+	const node = reader.firstSource?.dep;
+	dispose(reader);
 	let count = 0;
 	for (let link = node?.first; link !== undefined; link = link.next) count++;
 	return count;
@@ -516,8 +517,7 @@ export function onDispose(fn: () => void): void {
  * `onCleanup`, more permissive than React's hook-only access.
  */
 export function onCleanup(fn: () => void): void {
-	const obs = activeObserver();
-	if (obs) addCleanup(obs, fn);
+	if (observer !== undefined) addCleanup(observer, fn);
 }
 
 /** Most computations never have one, so the list is made for the first. */
@@ -548,16 +548,14 @@ export function batch<T>(fn: () => T): T {
  * a signal but should not re-run when it changes.
  */
 export function untrack<T>(fn: () => T): T {
-	// Push an `undefined` sentinel rather than a dummy Effect. A dummy
-	// gets `add()`-ed into every signal's `observers` Set on read and is
-	// never detached, leaking dead entries that grow each write. With
-	// `undefined` on top, `activeObserver()` returns undefined and reads
-	// register nothing — the actual "untracked" semantics.
-	observerStack.push(undefined);
+	// No observer, rather than a dummy one: a dummy would subscribe to every
+	// signal read and never leave.
+	const previous = observer;
+	observer = undefined;
 	try {
 		return fn();
 	} finally {
-		observerStack.pop();
+		observer = previous;
 	}
 }
 
