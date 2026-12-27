@@ -46,6 +46,8 @@ export interface AttrSlot {
 	 */
 	staticParts?: readonly string[];
 	staticPartIndex?: number;
+	/** Whether the browser navigates to, or loads, what this attribute holds. */
+	url: boolean;
 }
 export interface EventSlot {
 	kind: "event";
@@ -72,6 +74,13 @@ export interface Template {
 	 * render. Cloning is much cheaper than re-parsing the HTML string.
 	 */
 	readonly element: HTMLTemplateElement;
+	/**
+	 * What a render clones, made on the first one: `element`'s content, where a
+	 * text slot alone in its element is an empty text node instead of a comment.
+	 * One node to fill rather than one to make and insert. Hydration never uses
+	 * it: it reads the server's nodes against `element`.
+	 */
+	stamp: Element | DocumentFragment | undefined;
 	/** Slot descriptors in source order (same order as the `${...}` values). */
 	readonly slots: readonly Slot[];
 	/** How to reach the slots' nodes in a clone. */

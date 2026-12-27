@@ -13,7 +13,7 @@
  * mounted nodes.
  */
 
-import { getTemplate } from "./compile.js";
+import { getTemplate, stampOf } from "./compile.js";
 import { bindTemplateContext, readComponentLifecycle } from "./component.js";
 import { type EachList, readEach, readEachItems } from "./each.js";
 import { E_AURORA_DUPLICATE_KEY } from "./errors.js";
@@ -26,7 +26,12 @@ import {
 	sameWindow,
 } from "./lazy.js";
 import { bindMotionDom, bindScrollDom } from "./motionDom.js";
-import { isChildNode, isCommentNode, isElementNode } from "./nodes.js";
+import {
+	isChildNode,
+	isCommentNode,
+	isElementNode,
+	isTextNode,
+} from "./nodes.js";
 import {
 	batch,
 	effect,
@@ -234,14 +239,11 @@ function buildTemplate(
 	owned?: ChildNode[],
 ): DocumentFragment | Element {
 	const tpl = getTemplate(result.strings);
-	const { root, steps, targets } = tpl.walk;
+	const { steps, targets } = tpl.walk;
 	// Imported, not cloned: a clone belongs to the template's inert document,
 	// whose timeline never runs, and an animation a `motion=${…}` starts before
 	// the element is in the page was lost when the page adopted it.
-	const content = tpl.element.ownerDocument.importNode(
-		root ?? tpl.element.content,
-		true,
-	);
+	const content = tpl.element.ownerDocument.importNode(stampOf(tpl), true);
 	// Before any slot puts its content in.
 	if (owned !== undefined) {
 		if (isChildNode(content)) owned.push(content);
@@ -298,7 +300,7 @@ function buildTemplate(
 		// case (skip the binding) instead of crashing the whole render.
 		if (slot.kind === "text") {
 			// A text slot is anchored on the marker comment the template put there.
-			if (!isCommentNode(node)) {
+			if (!isCommentNode(node) && !isTextNode(node)) {
 				if (typeof console !== "undefined") {
 					console.warn(
 						`[aurora] render: slot ${i} (text) path ${slot.path.join(".")} resolved to a node that is not its marker — skipping binding`,
@@ -375,13 +377,16 @@ function applyElementSlot(
  */
 function applyTextSlot(
 	_slot: TextSlot,
-	anchor: Comment,
+	place: Comment | Text,
 	value: unknown,
 	cleanups: Disposer[],
 	queue: MountQueue,
 ): void {
+	const lone = isTextNode(place) ? place : undefined;
 	const list = readEach(value);
 	if (list !== undefined) {
+		const anchor = anchorAt(place);
+		lone?.remove();
 		bindEach(list, anchor, cleanups, queue, {
 			build: (rowValue, rowCleanups, rowQueue) =>
 				renderValueIntoNodes(rowValue, rowCleanups, rowQueue).nodes,
@@ -393,15 +398,16 @@ function applyTextSlot(
 	if (isScalar(value)) {
 		// Text that never changes: none of what follows, which is there to
 		// replace it. Most of a list's slots are this.
-		const text = anchor.ownerDocument.createTextNode(String(value));
-		anchor.parentNode?.insertBefore(text, anchor);
+		const text = lone ?? place.ownerDocument.createTextNode("");
+		text.data = String(value);
+		if (lone === undefined) place.parentNode?.insertBefore(text, place);
 		// Even inside an element of the template: one that something else moved
 		// out of its row stays behind when the row goes, and must not show it.
 		cleanups.push(() => text.remove());
 		return;
 	}
 	const slot: ShownSlot = {
-		anchor,
+		place,
 		queue,
 		shown: NOT_SHOWN,
 		text: undefined,
@@ -438,7 +444,12 @@ const NOT_SHOWN = Symbol("not shown");
 
 /** A text slot whose content can be replaced, and what it shows now. */
 interface ShownSlot {
-	readonly anchor: Comment;
+	/**
+	 * The comment its content goes in front of. A slot alone in its element has
+	 * an empty text node there, which its first text fills: it stays so for as
+	 * long as the slot shows text, and most never show anything else.
+	 */
+	place: Comment | Text;
 	/** The queue of the tree the slot is in. */
 	readonly queue: MountQueue;
 	/** The value it shows, to leave it alone when the next one renders the same. */
@@ -467,17 +478,44 @@ function empty(slot: ShownSlot): void {
 	if (nodes !== undefined) for (const n of nodes) n.remove();
 }
 
+/** `place` when it is a comment, else one put where its text node is. */
+function anchorAt(place: Comment | Text): Comment {
+	if (!isTextNode(place)) return place;
+	const anchor = place.ownerDocument.createComment("");
+	place.after(anchor);
+	return anchor;
+}
+
+/** Give `slot` the comment that content other than one text goes in front of. */
+function anchorOf(slot: ShownSlot): Comment {
+	const { place } = slot;
+	if (!isTextNode(place)) return place;
+	const anchor = anchorAt(place);
+	// Not yet its text: only the empty node that held the place.
+	if (slot.text === undefined) place.remove();
+	slot.place = anchor;
+	return anchor;
+}
+
 /** Show one text in an empty slot: nothing to dispose, no hook to run. */
 function showText(slot: ShownSlot, value: unknown): void {
 	slot.shown = value;
-	const parent = slot.anchor.parentNode;
+	const data = String(value);
+	if (isTextNode(slot.place) && data !== "") {
+		slot.place.data = data;
+		slot.text = slot.place;
+		return;
+	}
+	// An empty text keeps a comment beside it: `normalize()` takes it out.
+	const anchor = anchorOf(slot);
+	const parent = anchor.parentNode;
 	if (parent === null) return;
-	slot.text = document.createTextNode(String(value));
-	parent.insertBefore(slot.text, slot.anchor);
+	slot.text = document.createTextNode(data);
+	parent.insertBefore(slot.text, anchor);
 }
 
 function show(slot: ShownSlot, value: unknown): void {
-	const { anchor, queue } = slot;
+	const { queue } = slot;
 	if (slot.shown !== NOT_SHOWN) {
 		// An effect re-runs when anything it read changed, not only when its
 		// result did: a value that renders exactly as the one shown is left
@@ -485,20 +523,23 @@ function show(slot: ShownSlot, value: unknown): void {
 		if (sameContent(slot.shown, value)) return;
 		probe.emit?.({
 			kind: "slot",
-			target: anchor.parentElement ?? undefined,
+			target: slot.place.parentElement ?? undefined,
 			hint: Array.isArray(value) ? ARRAY_HINT : undefined,
 		});
 	}
 	slot.shown = value;
 	if (isScalar(value)) {
 		if (slot.text !== undefined) {
-			slot.text.data = String(value);
+			const data = String(value);
+			if (data === "") anchorOf(slot);
+			slot.text.data = data;
 			return;
 		}
 		empty(slot);
 		showText(slot, value);
 		return;
 	}
+	const anchor = anchorOf(slot);
 	empty(slot);
 	if (rendersNothing(value)) return;
 	// This render's hooks are collected apart from the shared queue,
@@ -1513,17 +1554,26 @@ function renderValueIntoNodes(
  * an identical value still fires every MutationObserver and restarts CSS
  * transitions keyed on the attribute, and on hydration rewrote what the
  * server had just written. Says whether it wrote.
+ *
+ * `url` false: the template said this attribute never holds a URL. `fresh`:
+ * the element was just cloned, so there is nothing of its own to compare with.
  */
-export function writeAttribute(el: Element, name: string, v: unknown): boolean {
+export function writeAttribute(
+	el: Element,
+	name: string,
+	v: unknown,
+	url = true,
+	fresh = false,
+): boolean {
 	assertNotMarkup(v);
 	if (v === null || v === undefined || v === false) {
 		if (!el.hasAttribute(name)) return false;
 		el.removeAttribute(name);
 		return true;
 	}
-	const next =
-		v === true ? "" : guardUrlAttribute(el.localName, name, String(v));
-	if (el.getAttribute(name) === next) return false;
+	const text = v === true ? "" : String(v);
+	const next = url ? guardUrlAttribute(el.localName, name, text) : text;
+	if (!fresh && el.getAttribute(name) === next) return false;
 	el.setAttribute(name, next);
 	return true;
 }
@@ -1571,11 +1621,19 @@ export function bindAttribute(
 	name: string,
 	value: unknown,
 	cleanups: Disposer[],
+	url = true,
+	fresh = false,
 ): void {
 	let first = true;
 	cleanups.push(
 		effect(() => {
-			const wrote = writeAttribute(el, name, readValue(value));
+			const wrote = writeAttribute(
+				el,
+				name,
+				readValue(value),
+				url,
+				fresh && first,
+			);
 			if (!first && wrote) {
 				probe.emit?.({ kind: "attribute", target: el, name });
 			}
@@ -1666,9 +1724,9 @@ function applyAttrSlot(
 ): void {
 	if (bindsMotion(slot, el, value, cleanups)) return;
 	if (isSignal(value) || typeof value === "function") {
-		bindAttribute(el, slot.name, value, cleanups);
+		bindAttribute(el, slot.name, value, cleanups, slot.url, true);
 	} else {
-		writeAttribute(el, slot.name, value);
+		writeAttribute(el, slot.name, value, slot.url, true);
 	}
 }
 

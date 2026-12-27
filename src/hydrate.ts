@@ -70,7 +70,7 @@ import {
 	type Slot,
 	type TemplateResult,
 } from "./types.js";
-import { guardUrlAttribute } from "./urlGuard.js";
+import { guardUrlAttribute, isUrlAttribute } from "./urlGuard.js";
 
 /**
  * Process-scoped flag so the "reactive nested template not reactive
@@ -1226,7 +1226,9 @@ function hydrateAttrSlot(
 	// Written only when it differs from what the element holds, so the first
 	// run leaves the attribute the server wrote alone.
 	if (isSignal(value) || typeof value === "function") {
-		bindAttribute(el, slot.name, value, cleanups);
+		// Asked of the element found, not of the template: this one is the server's.
+		const url = isUrlAttribute(el.localName, slot.name);
+		bindAttribute(el, slot.name, value, cleanups, url);
 	}
 	// Static attrs need no hydration — SSR already wrote them, guarded.
 }

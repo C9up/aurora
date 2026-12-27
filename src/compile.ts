@@ -36,6 +36,7 @@ import type {
 	TextSlot,
 	Walk,
 } from "./types.js";
+import { isUrlAttribute } from "./urlGuard.js";
 
 const TEMPLATE_CACHE = new WeakMap<TemplateStringsArray, Template>();
 
@@ -191,7 +192,9 @@ function collectSlots(
 		// Asked again with the names the parser gave: a scanner that misread the
 		// tag would have let the slot through, and the browser's reading is the
 		// one that runs.
-		assertBindableAttribute(attr.ownerElement?.localName ?? "", attr.name);
+		const element = attr.ownerElement?.localName ?? "";
+		assertBindableAttribute(element, attr.name);
+		const url = isUrlAttribute(element, attr.name);
 		// Regular attribute — may host one or more slots inline with static text.
 		// Strip the placeholder version (the renderer re-applies via setAttribute)
 		// so the inert template never carries the `__aurora_slot_0__` artefact.
@@ -199,7 +202,12 @@ function collectSlots(
 		// Even indices = static text, odd = slot indices. One slot with no
 		// surrounding static text → a "pure" attr slot; else carry static parts.
 		if (parts.length === 3 && parts[0] === "" && parts[2] === "") {
-			const slot: AttrSlot = { kind: "attr", path: localPath, name: attr.name };
+			const slot: AttrSlot = {
+				kind: "attr",
+				path: localPath,
+				name: attr.name,
+				url,
+			};
 			slots.push(slot);
 			slotIndex++;
 		} else {
@@ -217,6 +225,7 @@ function collectSlots(
 					name: attr.name,
 					staticParts,
 					staticPartIndex: i,
+					url,
 				};
 				slots.push(slot);
 				slotIndex++;
@@ -361,7 +370,41 @@ function compile(strings: TemplateStringsArray): Template {
 	}
 
 	const slots = collectSlots(tpl, classification, strings);
-	return { element: tpl, slots, walk: planWalk(tpl.content, slots) };
+	return {
+		element: tpl,
+		stamp: undefined,
+		slots,
+		walk: planWalk(tpl.content, slots),
+	};
+}
+
+/** @internal What a render clones (see {@link Template.stamp}). */
+export function stampOf(tpl: Template): Element | DocumentFragment {
+	if (tpl.stamp !== undefined) return tpl.stamp;
+	const { content } = tpl.element;
+	const { root } = tpl.walk;
+	// Copied within the template's inert document: no custom element starts here.
+	const stamp = content.ownerDocument.importNode(root ?? content, true);
+	for (const slot of tpl.slots) {
+		if (slot.kind !== "text") continue;
+		let node: Node | undefined = stamp;
+		for (const step of root === undefined ? slot.path : slot.path.slice(1)) {
+			node = node?.childNodes[step];
+		}
+		const parent = node?.parentNode;
+		if (
+			node !== undefined &&
+			isCommentNode(node) &&
+			parent !== undefined &&
+			parent !== null &&
+			isElementNode(parent) &&
+			parent.childNodes.length === 1
+		) {
+			node.replaceWith(content.ownerDocument.createTextNode(""));
+		}
+	}
+	tpl.stamp = stamp;
+	return stamp;
 }
 
 /** One step per node on the way to a slot, however many slots are past it. */
