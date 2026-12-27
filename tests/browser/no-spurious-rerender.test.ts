@@ -69,18 +69,15 @@ describe("a hydrated page fed the same data again", () => {
 			characterData: true,
 		});
 		hydrate(container, view);
-		// Hydration rewrote nothing the server had written. All it adds is the
-		// empty comment each list row starts at; the `.value` property is not an
+		// Hydration rewrote nothing the server had written, and added nothing: a
+		// row of one element needs no marker. The `.value` property is not an
 		// attribute and does not show here.
 		const adopted = observer.takeRecords().map((m) => ({
 			type: m.type,
 			added: [...m.addedNodes].map((n) => `${n.nodeName}:${n.textContent}`),
 			removed: m.removedNodes.length,
 		}));
-		expect(adopted).toEqual([
-			{ type: "childList", added: ["#comment:"], removed: 0 },
-			{ type: "childList", added: ["#comment:"], removed: 0 },
-		]);
+		expect(adopted).toEqual([]);
 
 		const input = container.querySelector("input");
 		if (input === null) throw new Error("no input");

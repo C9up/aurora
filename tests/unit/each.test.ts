@@ -467,12 +467,119 @@ describe("aurora > each > what a reorder touches", () => {
 		const stop = render(list(rows), host);
 		const ul = host.querySelector("ul");
 		const first = host.querySelector("li");
-		// As a drag and drop library does: the element and its marker move.
-		const marker = first?.previousSibling;
-		if (!ul || !first || !marker) throw new Error("a first row");
-		ul.append(marker, first);
+		if (!ul || !first) throw new Error("a first row");
+		// As a drag and drop library does: it moves the element.
+		ul.append(first);
 		rows([...five]);
 		expect(ids(host)).toBe("12345");
+		stop();
+	});
+
+	it("leaves a row that moved itself out of the list where it went", () => {
+		const host = document.createElement("div");
+		const elsewhere = document.createElement("div");
+		const rows = signal(five);
+		const stop = render(list(rows), host);
+		const [, second] = items(host);
+		if (!second) throw new Error("a second row");
+		elsewhere.append(second);
+		rows([...five].reverse());
+		expect(ids(host)).toBe("5431");
+		expect(second.parentNode).toBe(elsewhere);
+		rows(five.filter((row) => row.id !== 2));
+		expect(ids(host)).toBe("1345");
+		expect(second.parentNode).toBe(elsewhere);
+		stop();
+	});
+
+	it("touches only the row removed, and tells the others their new index", () => {
+		const host = document.createElement("div");
+		const rows = signal(five);
+		const seen: string[] = [];
+		const stop = render(
+			html`<ul>${each(
+				rows,
+				(row) => row.id,
+				(row, index) =>
+					html`<li data-id="${row().id}">${() => {
+						seen.push(`${row().id}@${index()}`);
+						return index();
+					}}</li>`,
+			)}</ul>`,
+			host,
+		);
+		seen.length = 0;
+		const observer = new MutationObserver(() => {});
+		observer.observe(host, { childList: true, subtree: true });
+		rows(five.filter((row) => row.id !== 3));
+		const changes = observer
+			.takeRecords()
+			.filter((record) => record.target === host.querySelector("ul"));
+		observer.disconnect();
+		expect(changes.length).toBe(1);
+		expect(changes[0]?.removedNodes.length).toBe(1);
+		expect(seen).toEqual(["4@2", "5@3"]);
+		expect(host.textContent).toBe("0123");
+		stop();
+	});
+
+	it("refuses a new row with the key of a row outside what changed", () => {
+		const host = document.createElement("div");
+		const rows = signal(five);
+		const stop = render(list(rows), host);
+		const [a, b, c, d, e] = five;
+		if (!a || !b || !c || !d || !e) throw new Error("five rows");
+		expect(() => rows([a, b, a, d, e])).toThrow(errors.E_AURORA_DUPLICATE_KEY);
+		expect(() => rows([a, b, c, e, d, e])).toThrow(
+			errors.E_AURORA_DUPLICATE_KEY,
+		);
+		expect(ids(host)).toBe("12345");
+		stop();
+	});
+
+	it("keeps the list as it was when a row fails to render", () => {
+		const host = document.createElement("div");
+		const rows = signal(five);
+		const stop = render(
+			html`<ul>${each(
+				rows,
+				(row) => row.id,
+				(row) => {
+					if (row().id === 7) throw new Error("no such row");
+					return html`<li data-id="${row().id}"></li>`;
+				},
+			)}</ul>`,
+			host,
+		);
+		const added = (id: number) => ({ id, name: `n${id}` });
+		expect(() => rows([added(6), added(7), ...five.slice(1)])).toThrow(
+			"no such row",
+		);
+		expect(ids(host)).toBe("12345");
+		rows([added(6), ...five.slice(1)]);
+		expect(ids(host)).toBe("62345");
+		stop();
+	});
+
+	it("moves a row of several nodes whole, next to rows of one element", () => {
+		const host = document.createElement("div");
+		const rows = signal(five);
+		const stop = render(
+			html`<ul>${each(
+				rows,
+				(row) => row.id,
+				(row) =>
+					row().id % 2
+						? html`<li>${row().id}</li>`
+						: html`<li>${row().id}</li><li>${() => row().name}</li>`,
+			)}</ul>`,
+			host,
+		);
+		expect(host.textContent).toBe("12n234n45");
+		rows([...five].reverse());
+		expect(host.textContent).toBe("54n432n21");
+		rows(five.filter((row) => row.id !== 4));
+		expect(host.textContent).toBe("12n235");
 		stop();
 	});
 });

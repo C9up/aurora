@@ -125,18 +125,20 @@ function collectMarkerPairs(container: Node): MarkerPair[] {
 	// some DOM implementations (happy-dom under vitest) ignore the
 	// numeric `whatToShow` filter and yield nothing. A manual recursion
 	// over childNodes is portable and visits comments in document order,
-	// so the stack pairs each `<!--$-->` with its matching `<!--/$-->`
-	// and the result is already start-ordered (no sort needed).
-	const pairs: MarkerPair[] = [];
-	const stack: Comment[] = [];
+	// so the stack pairs each `<!--$-->` with its matching `<!--/$-->`.
+	/** Listed when they open: the order hydration takes them in, parents first. */
+	const opened: Array<{ start: Comment; end: Comment | undefined }> = [];
+	const stack: Array<{ start: Comment; end: Comment | undefined }> = [];
 	const visit = (node: Node): void => {
 		if (isCommentNode(node)) {
 			const c = node;
 			if (c.data === SLOT_START) {
-				stack.push(c);
+				const pair = { start: c, end: undefined };
+				opened.push(pair);
+				stack.push(pair);
 			} else if (c.data === SLOT_END) {
-				const start = stack.pop();
-				if (start !== undefined) pairs.push({ start, end: c });
+				const pair = stack.pop();
+				if (pair !== undefined) pair.end = c;
 			}
 			return;
 		}
@@ -149,15 +151,10 @@ function collectMarkerPairs(container: Node): MarkerPair[] {
 		}
 	};
 	visit(container);
-	// `pairs` is in END order (innermost closes first). Sort by start's
-	// document position so consumption matches hydration's
-	// parents-before-children visit order.
-	pairs.sort((a, b) =>
-		a.start.compareDocumentPosition(b.start) &
-		4 /* DOCUMENT_POSITION_FOLLOWING */
-			? -1
-			: 1,
-	);
+	const pairs: MarkerPair[] = [];
+	for (const { start, end } of opened) {
+		if (end !== undefined) pairs.push({ start, end });
+	}
 	return pairs;
 }
 
@@ -556,8 +553,13 @@ function adoptEachRows(
 	markerCursor: MarkerCursor,
 ): EachRow[] {
 	const units = markerUnits(range);
-	const rawIndex = new Map<Node, number>();
-	for (const [i, n] of range.entries()) rawIndex.set(n, i);
+	/** Where each unit starts in `range`. */
+	const unitStarts: number[] = [];
+	let length = 0;
+	for (const unit of units) {
+		unitStarts.push(length);
+		length += unit.length;
+	}
 
 	const rows: EachRow[] = [];
 	/** Where each row's own nodes start in `range`, or undefined for none. */
@@ -569,12 +571,13 @@ function adoptEachRows(
 			item: signal(item),
 			index: signal(i),
 			nodes: [],
+			lone: false,
 			cleanups: [],
 		};
 		// Its own owner: the list adopts inside its effect, which would end the
 		// row's effects at the next change of the array (see `ownedBy`).
 		const own: MountQueue = { hooks: [], flushed: queue.flushed };
-		const { count, merged, slice, edges } = ownedBy(row.cleanups, () => {
+		const { count, merged, from, edges } = ownedBy(row.cleanups, () => {
 			const value = list.run(() => list.render(row.item, row.index));
 			const count = liveNodeCount(value);
 			const edges = edgeNodeTypes(value);
@@ -582,19 +585,19 @@ function adoptEachRows(
 			if (merged) offset -= 1;
 			const slice = unitNodes(units, offset, offset + count);
 			if (isTemplateResult(value)) {
+				row.lone = getTemplate(value.strings).walk.root !== undefined;
 				hydrateTemplateResult(value, slice, row.cleanups, own, markerCursor);
 			} else if (Array.isArray(value)) {
 				hydrateArrayItems(value, slice, row.cleanups, own, markerCursor);
 			}
-			return { count, merged, slice, edges };
+			return { count, merged, from: offset, edges };
 		});
 		const pending = own.hooks;
 		queue.hooks.push(() => {
 			own.flushed = true;
 			runMountHooks(pending.splice(0), row.cleanups);
 		});
-		const head = slice[0];
-		const start = head === undefined ? undefined : rawIndex.get(head);
+		const start = unitStarts[from];
 		starts.push(
 			start === undefined || count === 0 ? undefined : start + (merged ? 1 : 0),
 		);
@@ -611,6 +614,11 @@ function adoptEachRows(
 		if (start === undefined || row === undefined) continue;
 		row.nodes = range.slice(start, Math.max(start, next));
 		next = start;
+	}
+	for (const row of rows) {
+		const only = row.nodes[0];
+		row.lone &&=
+			row.nodes.length === 1 && only !== undefined && isElementNode(only);
 	}
 	return rows;
 }
@@ -744,10 +752,11 @@ function hydrateTemplateResult(
 	// ONE attribute value built from all of them plus the static segments in
 	// between. Binding each slot on its own would have the last writer win and
 	// wipe the statics, which is what render.ts already avoids server-side.
-	const multiGroups = new Map<string, MultiAttrGroup>();
+	let multiGroups: Map<string, MultiAttrGroup> | undefined;
 
+	const live = new LiveNodes(liveNodes);
 	for (const [i, slot] of tpl.slots.entries()) {
-		const liveNode = resolvePathLive(slot.path, liveNodes);
+		const liveNode = live.at(slot.path);
 		if (!liveNode) {
 			// Path missed in the live DOM — SSR markup diverges from the
 			// parsed template's shape. Surfacing the mismatch beats silent
@@ -762,6 +771,7 @@ function hydrateTemplateResult(
 		}
 		if (slot.kind === "attr" && slot.staticParts !== undefined) {
 			if (isElementNode(liveNode)) {
+				multiGroups ??= new Map();
 				collectMultiAttr(slot, liveNode, result.values[i], multiGroups);
 			}
 			continue;
@@ -778,6 +788,7 @@ function hydrateTemplateResult(
 		);
 	}
 
+	if (multiGroups === undefined) return;
 	for (const group of multiGroups.values()) {
 		applyMultiAttrGroup(group, cleanups);
 	}
@@ -846,14 +857,6 @@ function applyMultiAttrGroup(
 }
 
 /**
- * Resolve a slot's path against the LIVE DOM. The first index of the
- * path indexes into `liveNodes` directly (since we packaged them in a
- * synthetic root); subsequent indices walk the child node list normally.
- *
- * Text-slot paths point to a comment marker that doesn't exist in
- * hydration markup — we tolerate the miss and return null.
- */
-/**
  * Collapse each top-level `<!--$-->…<!--/$-->` range in `nodes` to a SINGLE
  * entry (its start marker), dropping the in-range content + end marker from the
  * count. SSR expands a structured slot (reactive OR a direct nested template)
@@ -913,23 +916,94 @@ function unitNodes(
 	from: number,
 	to: number,
 ): ChildNode[] {
-	return units.slice(from, to).flat();
+	const only = units[from];
+	return to - from === 1 && only !== undefined
+		? only
+		: units.slice(from, to).flat();
 }
 
-function resolvePathLive(path: NodePath, rootNodes: ChildNode[]): Node | null {
-	if (path.length === 0) return null;
-	// Collapse marker ranges at EVERY level so the live child list matches the
-	// parsed template's one-node-per-slot shape (see collapseMarkerRanges).
-	let children = collapseMarkerRanges(rootNodes);
-	const [head, ...rest] = path;
-	if (head === undefined) return null;
-	let node: Node | null = children[head] ?? null;
-	for (const step of rest) {
-		if (!node) break;
-		children = collapseMarkerRanges(Array.from(node.childNodes));
-		node = children[step] ?? null;
+/**
+ * Finds a template's slots in the LIVE DOM, by path: the first step counts the
+ * template's own nodes, the others the children of the node before.
+ *
+ * A marker range counts as one node at every level, as in the parsed template
+ * (see `collapseMarkerRanges`). Slots come in document order, so each search
+ * resumes where the last one stopped: starting over listed the children of
+ * every ancestor again, for each slot.
+ */
+class LiveNodes {
+	readonly #roots: readonly ChildNode[];
+	/** The last path found, and the node at each of its steps. */
+	readonly #steps: number[] = [];
+	readonly #nodes: ChildNode[] = [];
+
+	constructor(rootNodes: ChildNode[]) {
+		this.#roots = collapseMarkerRanges(rootNodes);
 	}
-	return node;
+
+	/** The node at `path`, or null where the markup diverges from the template. */
+	at(path: NodePath): Node | null {
+		const steps = this.#steps;
+		const nodes = this.#nodes;
+		let depth = 0;
+		while (depth < path.length && steps[depth] === path[depth]) depth++;
+		for (; depth < path.length; depth++) {
+			const step = path[depth] ?? 0;
+			const near = steps[depth];
+			const from = nodes[depth];
+			const parent: Node | undefined = nodes[depth - 1];
+			// What was found below belongs to another branch.
+			steps.length = depth;
+			nodes.length = depth;
+			let node: ChildNode | null | undefined;
+			if (depth === 0) node = this.#roots[step];
+			else if (
+				near !== undefined &&
+				near < step &&
+				from !== undefined &&
+				// Not if binding its slot replaced it.
+				from.parentNode === parent
+			) {
+				node = sibling(nextUnit(from), step - near - 1);
+			} else node = sibling(firstUnit(parent), step);
+			if (node === null || node === undefined) return null;
+			steps.push(step);
+			nodes.push(node);
+		}
+		return nodes[path.length - 1] ?? null;
+	}
+}
+
+/** The first child of `parent` that counts: a stray closing marker does not. */
+function firstUnit(parent: Node | undefined): ChildNode | null {
+	return skipClosing(parent?.firstChild ?? null);
+}
+
+/** What follows `node`, or the whole range when `node` opens one. */
+function nextUnit(node: ChildNode): ChildNode | null {
+	let depth = isCommentNode(node) && node.data === SLOT_START ? 1 : 0;
+	let next = node.nextSibling;
+	for (; next !== null && depth > 0; next = next.nextSibling) {
+		if (!isCommentNode(next)) continue;
+		if (next.data === SLOT_START) depth++;
+		else if (next.data === SLOT_END) depth--;
+	}
+	return skipClosing(next);
+}
+
+function skipClosing(node: ChildNode | null): ChildNode | null {
+	let n = node;
+	while (n !== null && isCommentNode(n) && n.data === SLOT_END) {
+		n = n.nextSibling;
+	}
+	return n;
+}
+
+/** The unit `count` places after `node`. */
+function sibling(node: ChildNode | null, count: number): ChildNode | null {
+	let n = node;
+	for (let i = 0; i < count && n !== null; i++) n = nextUnit(n);
+	return n;
 }
 
 function hydrateSlot(

@@ -432,3 +432,31 @@ describe("aurora > hydrate > direct (non-reactive) nested-template slots", () =>
 		expect(clicks).toBe(1); // listener wired to the RIGHT node, not a shifted one
 	});
 });
+
+describe("aurora > hydrate > finding the slots", () => {
+	it("binds slots that follow others at every level", () => {
+		const n = signal(1);
+		const page = () =>
+			html`<div>${[1, 2]}<p><b>${() => n()}</b><i title="${() => n()}">x</i></p>${html`<s>a</s><s>b</s>`}<p class="k ${() => n()}">${() => n()}</p></div><em>${() => n()}</em>`;
+		container.innerHTML = renderToString(page());
+		hydrate(container, page);
+		n(2);
+		const [first, last] = container.querySelectorAll("p");
+		expect(first?.textContent).toBe("2x");
+		expect(container.querySelector("i")?.title).toBe("2");
+		expect(last?.className).toBe("k 2");
+		expect(last?.textContent).toBe("2");
+		expect(container.querySelector("em")?.textContent).toBe("2");
+	});
+
+	it("binds the slots after an empty one of markup without markers", () => {
+		const text = signal("");
+		const page = () =>
+			html`<p>${() => text()}<b title="${() => text()}">b</b></p>`;
+		container.innerHTML = "<p><!----><b>b</b></p>";
+		hydrate(container, page);
+		text("now");
+		expect(container.querySelector("p")?.textContent).toBe("nowb");
+		expect(container.querySelector("b")?.title).toBe("now");
+	});
+});

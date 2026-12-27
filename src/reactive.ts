@@ -372,18 +372,22 @@ export function signal<T>(
 ): Signal<T> {
 	const equals = options?.equals ?? Object.is;
 	let value = initial;
-	const node = createDependency(undefined);
+	/** Made at the first read that subscribes: many signals never see one. */
+	let node: Dependency | undefined;
 
 	function accessor(...args: [] | [T] | [(prev: T) => T]): T | undefined {
 		if (args.length === 0) {
-			track(node);
+			if (activeObserver() !== undefined) {
+				node ??= createDependency(undefined);
+				track(node);
+			}
 			return value;
 		}
 		const arg = args[0];
 		const next = isUpdater(arg) ? arg(value) : arg;
 		if (equals(value, next)) return;
 		value = next;
-		markReaders(node, DIRTY);
+		if (node !== undefined) markReaders(node, DIRTY);
 		flushIfIdle();
 	}
 
