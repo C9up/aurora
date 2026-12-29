@@ -1888,16 +1888,29 @@ function applyEventSlot(
 		);
 		return;
 	}
-	const click = slot.event === "click";
-	// Called as the DOM calls a listener: `this` is the element it is bound to.
-	let listener: typeof value | undefined = value;
-	const handler = (event: Event): void => {
+	listen(el, slot.event, value, cleanups);
+}
+
+/**
+ * Call `listener` as the DOM calls one: `this` is the element it is bound to.
+ *
+ * Its own function, so the handler closes over nothing else: the handler stays
+ * on the element, and whoever still holds the element once it is disposed must
+ * not hold what the listener closed over.
+ */
+function listen(
+	el: Element,
+	name: string,
+	listener: CallableFunction | undefined,
+	cleanups: Disposer[],
+): void {
+	const click = name === "click";
+	el.addEventListener(name, (event) => {
 		if (listener === undefined) return;
 		// Where the click is in the element, as orbit's handlers read it.
 		if (click) withLocation(event, el);
 		Reflect.apply(listener, event.currentTarget, [event]);
-	};
-	el.addEventListener(slot.event, handler);
+	});
 	// Left on the element, which this template made and which goes with it: a
 	// list that empties took a listener off every row it was throwing away.
 	cleanups.push(() => {
