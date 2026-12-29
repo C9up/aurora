@@ -17,13 +17,7 @@
 
 /** What re-ran. */
 export type RerenderKind =
-	| "effect"
-	| "memo"
-	| "slot"
-	| "list"
-	| "attribute"
-	| "property"
-	| "setup";
+	"effect" | "memo" | "slot" | "list" | "attribute" | "property" | "setup";
 
 /** One re-run, as the runtime reports it. */
 export interface RerenderEvent {

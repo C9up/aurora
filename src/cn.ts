@@ -115,11 +115,7 @@ const any = (): boolean => true;
 
 /** The theme scales whose names `cn` cannot tell from a color name. */
 export type ThemeScale =
-	| "text"
-	| "shadow"
-	| "inset-shadow"
-	| "drop-shadow"
-	| "text-shadow";
+	"text" | "shadow" | "inset-shadow" | "drop-shadow" | "text-shadow";
 
 const themeNames = new Map<ThemeScale, Set<string>>();
 

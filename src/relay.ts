@@ -27,10 +27,7 @@ import { xsrfHeaderFor } from "./xsrf.js";
  * exposes — the first `relay()` call opens straight into `connecting`).
  */
 export type RelayStatus =
-	| "connecting"
-	| "connected"
-	| "disconnected"
-	| "reconnecting";
+	"connecting" | "connected" | "disconnected" | "reconnecting";
 
 export interface RelayClient {
 	subscribe<E>(channel: string, handler: (event: E) => void): () => void;

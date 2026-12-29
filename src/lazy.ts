@@ -16,8 +16,7 @@ export interface LazyList {
  * the top of its first row): a span, or pinned to the end, `height` tall.
  */
 export type LazyView =
-	| { kind: "span"; from: number; to: number }
-	| { kind: "end"; height: number };
+	{ kind: "span"; from: number; to: number } | { kind: "end"; height: number };
 
 export interface LazyWindow {
 	/** The first row built. */

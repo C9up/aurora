@@ -32,10 +32,7 @@ export interface LiveMount {
  * has no handler of its own by that name.
  */
 export type LiveEventOutcome =
-	| "handled"
-	| "unknown-session"
-	| "forbidden"
-	| "unknown-event";
+	"handled" | "unknown-session" | "forbidden" | "unknown-event";
 
 export interface LiveRouter {
 	/**
