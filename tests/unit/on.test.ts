@@ -156,4 +156,29 @@ describe("aurora > on", () => {
 		other(1);
 		expect(runs).toBe(1);
 	});
+
+	it("of a component not shown, hears nothing", () => {
+		const target = new EventTarget();
+		const seen = vi.fn();
+		let stopped = () => {};
+		const Page = component(() => {
+			on(target, "x", seen);
+			on(() => target, "x", seen);
+			on(target, "x", seen, { once: true });
+			stopped = on(target, "x", seen);
+			return html`<p>x</p>`;
+		});
+		const page = Page();
+		target.dispatchEvent(new Event("x"));
+		expect(seen).not.toHaveBeenCalled();
+		stopped();
+		const unmount = render(page, host);
+		target.dispatchEvent(new Event("x"));
+		expect(seen).toHaveBeenCalledTimes(3);
+		target.dispatchEvent(new Event("x"));
+		expect(seen).toHaveBeenCalledTimes(5);
+		unmount();
+		target.dispatchEvent(new Event("x"));
+		expect(seen).toHaveBeenCalledTimes(5);
+	});
 });

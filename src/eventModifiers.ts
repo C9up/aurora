@@ -12,11 +12,14 @@
  * Their order does not matter: what filters comes first, so
  * `@keydown.prevent.enter` leaves every other key alone.
  *
+ * On a gesture (`@longpress`, `@pan`, `@swipe`), only `once` means something.
+ *
  * An app can name an event of its own with a dot. A name whose ending is not
  * one of these is that name, whole.
  */
 
 import { isDevelopmentPage } from "./developmentPage.js";
+import { type GestureName, isGestureName } from "./gestures.js";
 import {
 	type HeldKey,
 	isComposing,
@@ -77,6 +80,7 @@ function parse(name: string): EventBinding {
 	if (end > 1) warnUnknown(name, parts[0] ?? "", parts[end - 1] ?? "");
 	// `.prevent` alone: there is no event to listen to but that one.
 	if (type === "") return { type: name, modifiers: undefined };
+	if (isGestureName(type)) warnGesture(name, type, modifiers);
 	return { type, modifiers: end === parts.length ? undefined : modifiers };
 }
 
@@ -107,6 +111,18 @@ function warnUnknown(name: string, first: string, part: string): void {
 	if (!(`on${first}` in document.documentElement)) return;
 	console.warn(
 		`[aurora] @${name}: "${part}" is not a modifier, so this listens to an event named "${name}"`,
+	);
+}
+
+/** A gesture is recognized from several events, and is none itself. */
+function warnGesture(
+	name: string,
+	gesture: GestureName,
+	{ prevent, stop, self }: Modifiers,
+): void {
+	if (!isDevelopmentPage() || !(prevent || stop || self)) return;
+	console.warn(
+		`[aurora] @${name}: a gesture is not a DOM event, so only ".once" applies to it — write @${gesture}, or listen to the pointer events`,
 	);
 }
 

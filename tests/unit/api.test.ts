@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Api, createApi, Service } from "../../src/api.js";
 import { command, isHttpError } from "../../src/index.js";
-import { isRpcError } from "../../src/rpc.js";
+import { createRpcClient, isRpcError } from "../../src/rpc.js";
 
 interface Sent {
 	url: string;
@@ -205,6 +205,66 @@ describe("aurora > api > a session that is over", () => {
 		server(rpcRefusal(-32000));
 		await expect(api.call("a")).rejects.toThrow();
 		expect(onUnauthorized).toHaveBeenCalledTimes(1);
+	});
+
+	it("extend() inherits the one of the two options it is not given", async () => {
+		server(rpcRefusal(-32000));
+		const parents = vi.fn();
+		const childs = vi.fn();
+		const isUnauthorized = (e: unknown) => isRpcError(e) && e.code === -32000;
+		const caught = (api: Api) => api.call("a").catch(() => undefined);
+
+		await caught(
+			createApi({ onUnauthorized: parents, isUnauthorized }).extend({
+				onUnauthorized: childs,
+			}),
+		);
+		expect(childs).toHaveBeenCalledTimes(1);
+		expect(parents).not.toHaveBeenCalled();
+
+		await caught(
+			createApi({ onUnauthorized: parents }).extend({ isUnauthorized }),
+		);
+		expect(parents).toHaveBeenCalledTimes(1);
+
+		await caught(
+			createApi({
+				baseURL: "https://app.test",
+				onUnauthorized: parents,
+			}).extend({ baseURL: "https://other.test", isUnauthorized }),
+		);
+		expect(parents).toHaveBeenCalledTimes(1);
+	});
+
+	it("is told of a 401 on the RPC address itself, once for a call", async () => {
+		server(status(401));
+		const onUnauthorized = vi.fn();
+		const api = createApi({ onUnauthorized });
+		const caught = (p: Promise<unknown>) => p.catch(() => undefined);
+		await caught(api.post("/rpc", {}));
+		expect(onUnauthorized).toHaveBeenCalledTimes(1);
+		await caught(createRpcClient({ http: api }).call("a"));
+		expect(onUnauthorized).toHaveBeenCalledTimes(2);
+		await caught(api.call("a"));
+		expect(onUnauthorized).toHaveBeenCalledTimes(3);
+		await caught(api.call("a", {}, { onUnauthorized: false }));
+		expect(onUnauthorized).toHaveBeenCalledTimes(3);
+	});
+
+	it("a predicate that throws does not hide what failed", async () => {
+		const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+		const offline = new TypeError("Failed to fetch");
+		server(() => Promise.reject(offline));
+		const onUnauthorized = vi.fn();
+		const api = createApi({
+			onUnauthorized,
+			isUnauthorized: () => {
+				throw new Error("mine");
+			},
+		});
+		await expect(api.get("/a")).rejects.toBe(offline);
+		expect(logged).toHaveBeenCalledTimes(1);
+		expect(onUnauthorized).not.toHaveBeenCalled();
 	});
 
 	it("a handler that throws does not hide the refusal", async () => {

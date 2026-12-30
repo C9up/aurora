@@ -53,6 +53,11 @@ export interface RpcClientOptions {
 	xsrfCookieName?: string;
 	/** Header to echo the CSRF token in. Default `X-XSRF-TOKEN`. */
 	xsrfHeaderName?: string;
+	/**
+	 * `false`: do not tell the `onUnauthorized` of the `createApi()` client given
+	 * as `http` when a call is refused.
+	 */
+	onUnauthorized?: false;
 }
 
 /**
@@ -76,6 +81,10 @@ export function createRpcClient(options: RpcClientOptions = {}): RpcClient {
 		// their own `http` got a client that read the cookie and one that did
 		// not, depending on which constructor argument they used.
 		transport: (url, body, { signal }) =>
-			http.post<unknown>(url, body, { signal, xsrf: options.xsrf }),
+			http.post<unknown>(url, body, {
+				signal,
+				xsrf: options.xsrf,
+				onUnauthorized: options.onUnauthorized,
+			}),
 	});
 }

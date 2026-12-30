@@ -155,7 +155,66 @@ describe("aurora > timeout", () => {
 	});
 });
 
+describe("aurora > timers > in an effect run again during a setup", () => {
+	const flag = signal(false);
+	const Writer = component(() => {
+		flag(true);
+		return html`<p>x</p>`;
+	});
+	beforeEach(() => flag(false));
+
+	it("start at once when the effect is not that component's", () => {
+		const fn = vi.fn();
+		const stop = effect(() => {
+			if (flag()) timeout(fn, 1);
+		});
+		Writer();
+		vi.advanceTimersByTime(1);
+		expect(fn).toHaveBeenCalledTimes(1);
+		stop();
+	});
+
+	it("start at once when its component is mounted, and wait until it is", () => {
+		const fn = vi.fn();
+		const Owner = component(() => {
+			effect(() => {
+				if (flag()) timeout(fn, 1);
+			});
+			return html`<p>x</p>`;
+		});
+		const host = document.createElement("div");
+		const owner = Owner();
+		Writer();
+		vi.advanceTimersByTime(1);
+		expect(fn).not.toHaveBeenCalled();
+		const unmount = render(owner, host);
+		vi.advanceTimersByTime(1);
+		expect(fn).toHaveBeenCalledTimes(1);
+		flag(false);
+		Writer();
+		vi.advanceTimersByTime(1);
+		expect(fn).toHaveBeenCalledTimes(2);
+		unmount();
+	});
+});
+
 describe("aurora > debounce", () => {
+	it("called in a setup, waits for the mount", () => {
+		const fn = vi.fn();
+		const Page = component(() => {
+			const save = debounce(fn, 5);
+			save(1);
+			save(2);
+			return html`<p>x</p>`;
+		});
+		const page = Page();
+		expect(vi.getTimerCount()).toBe(0);
+		const unmount = render(page, document.createElement("div"));
+		vi.advanceTimersByTime(5);
+		expect(fn.mock.calls).toEqual([[2]]);
+		unmount();
+	});
+
 	it("calls once, with the last arguments, after a silence", () => {
 		const find = vi.fn();
 		const search = debounce(find, 100);

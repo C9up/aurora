@@ -24,7 +24,15 @@ import {
 	E_AURORA_MISSING_CONTEXT,
 	E_AURORA_OUTSIDE_COMPONENT,
 } from "./errors.js";
-import { isSignal, setOwner, untrack } from "./reactive.js";
+import {
+	currentHome,
+	endAll,
+	type Home,
+	isSignal,
+	type OwnerScope,
+	setOwner,
+	untrack,
+} from "./reactive.js";
 import { probe } from "./rerenders.js";
 import {
 	type Disposer,
@@ -38,7 +46,7 @@ import {
  * surrounding `render()` can dispose everything when the component
  * unmounts. The stack lets `component()` nest safely.
  */
-class ComponentContext {
+class ComponentContext implements OwnerScope, Home {
 	/** Cleanup functions to run at unmount. `onUnmount` pushes here. */
 	cleanups: Disposer[] | undefined;
 	/**
@@ -46,11 +54,20 @@ class ComponentContext {
 	 * `cleanups` because the server runs these and nothing else: it ends what a
 	 * render subscribed, but it never mounted anything to unmount.
 	 */
-	readonly owned: Disposer[] = [];
+	owned: Disposer[] | undefined;
 	/** Mount hooks queued via `onMount` — flushed after setup returns. */
 	mountHooks: Array<EffectCallback> | undefined;
 	/** Values this component provided, by context key. Most provide none. */
 	provided: Map<symbol, unknown> | undefined;
+	/**
+	 * The components its setup built, when they or what they built have something
+	 * to end. The server ends them with this one: one of them may never be shown.
+	 */
+	built: ComponentContext[] | undefined;
+	/** Where it stands: its mount hooks are taken once its setup returned. */
+	stage: "setup" | "built" | "mounted" = "setup";
+	/** What was asked to start between the two last stages. */
+	private late: Array<() => void> | undefined;
 
 	/**
 	 * @param above The nearest component above this one that provided
@@ -59,6 +76,73 @@ class ComponentContext {
 	 *   stack.
 	 */
 	constructor(readonly above: ComponentContext | undefined) {}
+
+	get home(): Home {
+		return this;
+	}
+
+	whenMounted(start: () => void): void {
+		if (this.stage === "mounted") {
+			start();
+		} else if (this.stage === "setup") {
+			this.mountHooks ??= [];
+			this.mountHooks.push(start);
+		} else {
+			this.late ??= [];
+			this.late.push(start);
+		}
+	}
+
+	/** Its first mount hook. */
+	mounted(): void {
+		this.stage = "mounted";
+		// For the server only, and it mounts nothing: not to be held here.
+		this.built = undefined;
+		const late = this.late ?? [];
+		this.late = undefined;
+		for (const start of late) start();
+	}
+
+	/** Add what ends it and every component it built to `into`. */
+	collect(into: Set<Disposer>): void {
+		for (const end of this.owned ?? []) into.add(end);
+		for (const inner of this.built ?? []) inner.collect(into);
+	}
+}
+
+/**
+ * Where the components built outside any other go, while a page is built or
+ * turned into a string on the server.
+ */
+let collector: Set<Disposer> | undefined;
+
+/**
+ * @internal Run `fn`, adding what ends the components it builds to `into`,
+ * shown or not. Up to its first `await`, if it has one.
+ */
+export function collectBuilt<T>(into: Set<Disposer>, fn: () => T): T {
+	const saved = collector;
+	collector = into;
+	try {
+		return fn();
+	} finally {
+		collector = saved;
+	}
+}
+
+/** `ctx` was just built: whoever built it ends it on the server. */
+function handToBuilder(ctx: ComponentContext): void {
+	if (ctx.owned === undefined && ctx.built === undefined) return;
+	const builder =
+		contextStack.length > stackBase
+			? contextStack[contextStack.length - 1]
+			: undefined;
+	if (builder === undefined) {
+		if (collector !== undefined) ctx.collect(collector);
+		return;
+	}
+	builder.built ??= [];
+	builder.built.push(ctx);
 }
 
 const contextStack: ComponentContext[] = [];
@@ -219,11 +303,11 @@ export function component<P = Record<string, never>>(
 		const ctx = new ComponentContext(nearestProvider());
 		contextStack.push(ctx);
 		// Own the reactive scope of setup: effects/memos created here register
-		// their disposer into ctx.owned and tear down at unmount (or, on the
+		// their disposer into it and tear down at unmount (or, on the
 		// server, once the string is built), instead of leaking their signal
 		// subscriptions. Restored after setup so the outer scope (or none)
 		// resumes. Save/restore handles nested component() calls.
-		const prevOwner = setOwner(ctx.owned);
+		const prevOwner = setOwner(ctx);
 		let result: TemplateResult;
 		try {
 			// Untracked: a component is built inside the accessor of the slot that
@@ -237,12 +321,16 @@ export function component<P = Record<string, never>>(
 			result = untrack(() => setup((props ?? ({} as P)) as P));
 		} catch (error) {
 			// Nothing will ever mount it, so nothing else would end what it began.
-			for (const dispose of ctx.owned.splice(0)) dispose();
+			const begun = new Set<Disposer>();
+			ctx.collect(begun);
+			endAll(begun);
 			throw error;
 		} finally {
 			setOwner(prevOwner);
 			contextStack.pop();
 		}
+		ctx.stage = "built";
+		handToBuilder(ctx);
 		return wrapWithLifecycle(result, ctx);
 	};
 }
@@ -353,6 +441,8 @@ export interface ComponentLifecycle {
 	cleanups: readonly Disposer[];
 	/** Only the disposers of what setup created — what the server ends. */
 	disposers: readonly Disposer[];
+	/** The components it is made of, when they built others: the server ends those too. */
+	builders?: ReadonlyArray<ComponentContext> | undefined;
 }
 
 /**
@@ -415,7 +505,8 @@ function wrapWithLifecycle(
 	// drains the queue outermost-first everywhere else.
 	const existing = readComponentLifecycle(result);
 	if (
-		ctx.owned.length === 0 &&
+		ctx.owned === undefined &&
+		ctx.built === undefined &&
 		ctx.cleanups === undefined &&
 		ctx.mountHooks === undefined
 	) {
@@ -426,14 +517,21 @@ function wrapWithLifecycle(
 		return result;
 	}
 	const mountHooks = ctx.mountHooks ?? [];
-	const cleanups = [...ctx.owned, ...(ctx.cleanups ?? [])];
+	// What it owns may ask later on whether it is mounted.
+	if (ctx.owned !== undefined || ctx.built !== undefined) {
+		mountHooks.unshift(() => ctx.mounted());
+	}
+	const owned = ctx.owned ?? [];
+	const cleanups = [...owned, ...(ctx.cleanups ?? [])];
+	const builders = ctx.built === undefined ? undefined : [ctx];
 	const lifecycle: ComponentLifecycle =
 		existing === undefined
-			? { mountHooks, cleanups, disposers: ctx.owned }
+			? { mountHooks, cleanups, disposers: owned, builders }
 			: {
 					mountHooks: [...mountHooks, ...existing.mountHooks],
 					cleanups: [...cleanups, ...existing.cleanups],
-					disposers: [...ctx.owned, ...existing.disposers],
+					disposers: [...owned, ...existing.disposers],
+					builders: [...(builders ?? []), ...(existing.builders ?? [])],
 				};
 	const carrier: Carrier = result;
 	carrier[COMPONENT_LIFECYCLE] = lifecycle;
@@ -484,14 +582,15 @@ export function onMount(fn: EffectCallback): void {
 }
 
 /**
- * @internal Run `start` once the component whose setup is running is mounted,
- * and now anywhere else. What it starts never starts on the server, which
+ * @internal Run `start` once the component it is called for is mounted (see
+ * `currentHome`), and now when there is none. What it starts never starts on the server, which
  * mounts nothing: not even for a render that fails, or never comes, and so
  * would never have ended it.
  */
 export function whenMounted(start: () => void): void {
-	if (contextStack.length > stackBase) onMount(start);
-	else start();
+	const home = currentHome();
+	if (home === undefined) start();
+	else home.whenMounted(start);
 }
 
 /**

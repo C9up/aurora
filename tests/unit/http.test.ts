@@ -174,6 +174,30 @@ describe("aurora > http > HttpClient", () => {
 		expect(err).toBeInstanceOf(E_AURORA_HTTP_REQUEST_FAILED);
 	});
 
+	it.each([
+		["application/vnd.api+json", true],
+		["application/problem+json; charset=utf-8", true],
+		["Application/JSON", true],
+		["application/json-seq", false],
+		["text/plain", false],
+	])("reads a refusal sent as %s", async (type, parsed) => {
+		const text = '{"title":"Required"}';
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(
+				async () =>
+					new Response(text, {
+						status: 422,
+						headers: { "content-type": type },
+					}),
+			),
+		);
+		const error = await new HttpClient().get("/a").catch((e: unknown) => e);
+		expect(isHttpError(error) && error.data).toEqual(
+			parsed ? { title: "Required" } : text,
+		);
+	});
+
 	it("returns null for a 204 No Content response", async () => {
 		stubFetch(() => new Response(null, { status: 204 }));
 		const client = new HttpClient();

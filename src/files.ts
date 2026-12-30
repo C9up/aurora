@@ -38,10 +38,9 @@ export function saveFile(
 	link.href = url;
 	// Present even when empty: without it the page would go to the file.
 	link.download = name;
-	link.hidden = true;
-	document.body.appendChild(link);
+	// Never put in the page: its click would close the menu or the dialog that
+	// closes on a click outside of it.
 	link.click();
-	link.remove();
 	setTimeout(() => URL.revokeObjectURL(url), KEEP_MS);
 }
 

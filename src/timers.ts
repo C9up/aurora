@@ -99,6 +99,15 @@ export function debounce<TArgs extends unknown[]>(
 	let timer: Timer | undefined;
 	let waiting: TArgs | undefined;
 	let ended = false;
+	let mounted = false;
+	/** Wait from now on, or from the mount on for a call made in the setup. */
+	const wait = (): void => {
+		if (mounted && !ended) timer = setTimeout(flush, ms);
+	};
+	whenMounted(() => {
+		mounted = true;
+		if (waiting !== undefined) wait();
+	});
 
 	const cancel = (): void => {
 		clearTimeout(timer);
@@ -114,7 +123,7 @@ export function debounce<TArgs extends unknown[]>(
 		if (ended || serverRender.active) return;
 		clearTimeout(timer);
 		waiting = args;
-		timer = setTimeout(flush, ms);
+		wait();
 	};
 	onDispose(() => {
 		ended = true;

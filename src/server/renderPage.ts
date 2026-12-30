@@ -33,7 +33,7 @@ import { E_AURORA_ILLEGAL_ROOT_TAG, E_AURORA_VISIT_PROPS } from "../errors.js";
 import { createIdCounter, setIdCounterReader } from "../id.js";
 import type { Pages } from "../Pages.js";
 import { PAGE_DATA_ATTRIBUTE, PAGE_DATA_SELECTOR } from "../pageData.js";
-import { renderToString } from "../ssr.js";
+import { buildToString } from "../ssr.js";
 import { setRouteManifestReader, setRouteUseRecorder } from "../url.js";
 import {
 	VISIT_FRAMEWORK,
@@ -414,8 +414,7 @@ async function renderPageInScope<P>(
 		}
 		wireProps = page.props;
 	}
-	const tree = await factory(wireProps);
-	const body = renderToString(tree);
+	const body = await buildToString(() => factory(wireProps));
 
 	const importmap = {
 		"@c9up/aurora": "/__assets/aurora/index.js",

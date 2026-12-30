@@ -196,4 +196,42 @@ describe("aurora > event modifiers", () => {
 		expect(warn).toHaveBeenCalledTimes(1);
 		expect(String(warn.mock.calls[0])).toContain('"prevnt"');
 	});
+
+	describe.each(mounts)("on a gesture, %s", (_, mount) => {
+		function tap(target: Element): void {
+			const at = { bubbles: true, pointerId: 1, isPrimary: true, button: 0 };
+			target.dispatchEvent(new PointerEvent("pointerdown", at));
+			vi.advanceTimersByTime(600);
+			target.dispatchEvent(new PointerEvent("pointerup", at));
+		}
+
+		beforeEach(() => void vi.useFakeTimers());
+		afterEach(() => void vi.useRealTimers());
+
+		it("still recognizes it, once if asked", () => {
+			const seen: string[] = [];
+			mount(
+				() =>
+					html`<b @longpress.once=${(e: { type: string }) => seen.push(e.type)}></b>`,
+			);
+			tap(el("b"));
+			tap(el("b"));
+			expect(seen).toEqual(["longpress"]);
+		});
+
+		it("still recognizes it with a modifier that means nothing there", () => {
+			let seen = 0;
+			mount(() => html`<b @longpress.prevent=${() => seen++}></b>`);
+			tap(el("b"));
+			expect(seen).toBe(1);
+		});
+	});
+
+	it("says while developing which modifiers mean nothing on a gesture", () => {
+		Reflect.set(globalThis, "__AURORA_DEV__", true);
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		render(html`<b @swipe.stop=${() => {}} @pan.once=${() => {}}></b>`, host);
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(String(warn.mock.calls[0])).toContain("@swipe.stop");
+	});
 });

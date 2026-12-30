@@ -20,7 +20,7 @@
  *      `hydrate(document.getElementById('aurora-root'), factory)` itself.
  */
 
-import { renderToString } from "./ssr.js";
+import { buildToString } from "./ssr.js";
 import type { TemplateResult } from "./types.js";
 
 /**
@@ -96,8 +96,7 @@ export function auroraRoute(
 	const shell = config.shell ?? DEFAULT_SHELL;
 
 	return async (ctx) => {
-		const tree = await config.render(ctx);
-		const body = renderToString(tree);
+		const body = await buildToString(() => config.render(ctx));
 		const html = shell(body, entry);
 		ctx.response.header("content-type", "text/html; charset=utf-8");
 		ctx.response.send(html);

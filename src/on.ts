@@ -10,6 +10,7 @@
  * For an element of the template, `@event=${…}` stays the way.
  */
 
+import { whenMounted } from "./component.js";
 import { effect, onDispose, untrack } from "./reactive.js";
 import { serverRender } from "./serverRender.js";
 import type { Disposer } from "./types.js";
@@ -94,9 +95,16 @@ export function on(
 		// otherwise subscribe to what the listener reads.
 		untrack(() => Reflect.apply(listener, undefined, [event]));
 	};
+	// From the mount on: a component that is built and not shown hears nothing.
 	const listen = (to: EventTarget): Disposer => {
-		to.addEventListener(type, handler, options);
-		return () => to.removeEventListener(type, handler, options);
+		let ended = false;
+		whenMounted(() => {
+			if (!ended) to.addEventListener(type, handler, options);
+		});
+		return () => {
+			ended = true;
+			to.removeEventListener(type, handler, options);
+		};
 	};
 	if (typeof target === "function") {
 		stop = effect(() => {

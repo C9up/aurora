@@ -115,6 +115,31 @@ describe("aurora > hotkey", () => {
 		expect(fires("?", "?")).toBe(true);
 	});
 
+	it("a sign typed with AltGr, or with Option on a Mac, is that sign", async () => {
+		const altGr = { ctrlKey: true, altKey: true, modifierAltGraph: true };
+		expect(fires("@", "@", altGr)).toBe(true);
+		expect(fires("@", "@", { ctrlKey: true, altKey: true })).toBe(false);
+		// Typed in a field, it is a character: not Ctrl+@.
+		expect(fires("ctrl+@", "@", altGr)).toBe(false);
+		expect(fires("@", "@", { altKey: true })).toBe(false);
+		vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+		vi.resetModules();
+		const mac = await import("../../src/hotkey.js");
+		const fn = vi.fn();
+		stops.push(mac.hotkey("[", fn));
+		press("[", { altKey: true, shiftKey: true });
+		expect(fn).toHaveBeenCalledTimes(1);
+	});
+
+	it("a digit alone is the one typed, whatever key types it", () => {
+		// A French keyboard: `-` and, with Shift, `6`.
+		const key = { code: "Digit6" };
+		expect(fires("6", "-", key)).toBe(false);
+		expect(fires("-", "-", key)).toBe(true);
+		expect(fires("6", "6", { ...key, shiftKey: true })).toBe(true);
+		expect(fires("shift+6", "^", { ...key, shiftKey: true })).toBe(true);
+	});
+
 	it("finds a key by its place when what it types says nothing", () => {
 		const ctrl = { ctrlKey: true };
 		expect(fires("mod+k", "л", { ...ctrl, code: "KeyK" })).toBe(true);
@@ -185,6 +210,15 @@ describe("aurora > hotkey", () => {
 		});
 	});
 
+	it("keeps the browser out of it for as long as the keys are held", () => {
+		const save = vi.fn();
+		stops.push(hotkey("mod+s", save));
+		const ctrl = { ctrlKey: true };
+		expect(press("s", ctrl).defaultPrevented).toBe(true);
+		expect(press("s", { ...ctrl, repeat: true }).defaultPrevented).toBe(true);
+		expect(save).toHaveBeenCalledTimes(1);
+	});
+
 	it("ignores the keydown a browser sends when it fills a form", () => {
 		const fn = vi.fn();
 		stops.push(hotkey("a", fn));
@@ -201,5 +235,13 @@ describe("aurora > hotkey", () => {
 		Reflect.set(globalThis, "__AURORA_DEV__", true);
 		stops.push(hotkey(["mod+entr", "cmmd+k", "mod+k", ""], () => {}));
 		expect(warn).toHaveBeenCalledTimes(3);
+	});
+
+	it("tells to write the sign itself, not Shift and the key under it", () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		Reflect.set(globalThis, "__AURORA_DEV__", true);
+		stops.push(hotkey(["mod+shift+/", "mod+?", "mod+shift+k"], () => {}));
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls[0]?.[0]).toContain("mod+shift+/");
 	});
 });

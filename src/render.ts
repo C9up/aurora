@@ -36,6 +36,7 @@ import {
 import {
 	batch,
 	effect,
+	endAll,
 	isSignal,
 	memo,
 	type OwnerScope,
@@ -81,6 +82,25 @@ export interface MountQueue {
 	/** What fills the refs bound in it, before any hook runs. */
 	refs: Array<() => void> | undefined;
 	flushed: boolean;
+	/** What it was filled for is gone: its hooks have nothing to mount any more. */
+	ended: boolean;
+}
+
+/** @internal An empty queue. */
+export function mountQueue(flushed = false): MountQueue {
+	return { hooks: undefined, refs: undefined, flushed, ended: false };
+}
+
+/**
+ * @internal The content `queue` was filled for ends with `cleanups`. It can go
+ * before its hooks ran: a ref being filled, or the `onMount` of something else,
+ * changes what a slot shows.
+ */
+export function endsWith(queue: MountQueue, cleanups: Disposer[]): void {
+	if (queue.hooks === undefined) return;
+	cleanups.push(() => {
+		queue.ended = true;
+	});
 }
 
 /** @internal Have `hook` run when `queue` is flushed. */
@@ -144,7 +164,7 @@ export function flushHooks(queue: MountQueue, cleanups: Disposer[]): void {
 	const { hooks } = queue;
 	if (hooks === undefined) return;
 	queue.hooks = undefined;
-	runMountHooks(hooks, cleanups);
+	runMountHooks(hooks, cleanups, queue);
 }
 
 /**
@@ -152,23 +172,30 @@ export function flushHooks(queue: MountQueue, cleanups: Disposer[]): void {
  *
  * Failures are swallowed per hook: one component's bad `onMount` must not stop
  * its siblings from mounting.
+ *
+ * Stops once `queue` has ended. A hook can end it itself, by closing what it is
+ * in: what that hook started came after `cleanups` ran, and ends here.
  */
 export function runMountHooks(
 	hooks: Array<EffectCallback>,
 	cleanups: Disposer[],
+	queue?: MountQueue,
 ): void {
+	const ended = (): boolean => queue?.ended === true;
 	// The hooks' effects end with the component: an effect an `onMount`
 	// created had no owner, and went on running after the component that made
 	// it was unmounted.
 	const previous = setOwner(cleanups);
 	try {
 		for (const hook of hooks) {
+			if (ended()) return;
 			try {
 				const teardown = hook();
 				if (typeof teardown === "function") cleanups.push(teardown);
 			} catch {
 				/* swallow — one bad onMount should not block sibling components */
 			}
+			if (ended()) endAll(cleanups.splice(0));
 		}
 	} finally {
 		setOwner(previous);
@@ -185,11 +212,7 @@ export function render(
 	container: Element | DocumentFragment,
 ): Disposer {
 	const cleanups: Disposer[] = [];
-	const queue: MountQueue = {
-		hooks: undefined,
-		refs: undefined,
-		flushed: false,
-	};
+	const queue = mountQueue();
 
 	// Untracked, hooks included: a root is its own even when an effect renders
 	// it. An overlay renders its content into a portal from the effect that
@@ -230,10 +253,15 @@ export function render(
 		// Untracked too: the effect that rendered a root usually disposes it at
 		// the start of its next run, and what an `onUnmount` or an `onMount`'s
 		// teardown read there subscribed that effect.
-		untrack(() => {
-			for (const c of cleanups.splice(0)) c();
-		});
-		for (const node of mountedNodes.splice(0)) node.remove();
+		//
+		// In one update: a ref emptied on the way re-ran a slot not disposed
+		// yet, which mounted something during the unmount.
+		untrack(() =>
+			batch(() => {
+				endAll(cleanups.splice(0));
+				for (const node of mountedNodes.splice(0)) node.remove();
+			}),
+		);
 	};
 }
 
@@ -528,7 +556,7 @@ interface ShownSlot {
 function empty(slot: ShownSlot): void {
 	const { cleanups, nodes, text } = slot;
 	slot.cleanups = undefined;
-	if (cleanups !== undefined) for (const d of cleanups) d();
+	if (cleanups !== undefined) endAll(cleanups.splice(0));
 	slot.nodes = undefined;
 	slot.text = undefined;
 	text?.remove();
@@ -611,11 +639,7 @@ function show(slot: ShownSlot, value: unknown): void {
 	// content run its components' `onMount` at once, before any of it was in
 	// the document — `querySelector` found nothing, a measurement read 0.
 	// Deferred to this queue instead, they run after the insertion.
-	const own: MountQueue = {
-		hooks: undefined,
-		refs: undefined,
-		flushed: false,
-	};
+	const own = mountQueue();
 	const cleanups: Disposer[] = [];
 	slot.cleanups = cleanups;
 	const { nodes, owned } = renderValueIntoNodes(value, cleanups, own);
@@ -623,6 +647,7 @@ function show(slot: ShownSlot, value: unknown): void {
 	if (!parent) return;
 	for (const n of nodes) parent.insertBefore(n, anchor);
 	slot.nodes = owned;
+	endsWith(own, cleanups);
 	if (queue.flushed) {
 		// After insertion, exactly as at the root: an `onMount` that
 		// measures, focuses or observes has to see a live node.
@@ -640,10 +665,7 @@ function show(slot: ShownSlot, value: unknown): void {
 	// pushed onto a list nobody would drain again, and a component it built
 	// never ran its `onMount`.
 	deferRefs(own, queue);
-	addHook(queue, () => {
-		slot.cleanups ??= [];
-		flushHooks(own, slot.cleanups);
-	});
+	addHook(queue, () => flushHooks(own, cleanups));
 }
 
 /** One row of a keyed list: the accessors it was built with, and its teardowns. */
@@ -935,6 +957,7 @@ export function bindEach(
 			hooks: undefined,
 			refs: undefined,
 			flushed: false,
+			ended: false,
 			start: unbuilt,
 			lone: false,
 			position: index,
@@ -988,6 +1011,7 @@ export function bindEach(
 				hooks: undefined,
 				refs: undefined,
 				flushed: true,
+				ended: false,
 				start,
 				lone: row.lone && head !== undefined,
 				position: r,
@@ -1521,9 +1545,7 @@ export function eachNodes(
  */
 export function ownedBy<T>(cleanups: Disposer[], fn: () => T): T {
 	const owned: Disposer[] = [];
-	cleanups.push(() => {
-		for (const end of owned.splice(0)) end();
-	});
+	cleanups.push(() => endAll(owned.splice(0)));
 	const previous = setOwner(owned);
 	try {
 		return fn();
@@ -1536,8 +1558,9 @@ export function ownedBy<T>(cleanups: Disposer[], fn: () => T): T {
 function disposeRow(row: PlacedRow): void {
 	const { owned } = row;
 	row.owned = undefined;
-	if (owned !== undefined) for (const end of owned) end();
-	for (const d of row.cleanups.splice(0)) d();
+	row.ended = true;
+	if (owned !== undefined) endAll(owned);
+	endAll(row.cleanups.splice(0));
 }
 
 /** A value built into nodes: those to insert, and those the caller owns (see {@link Mounted}). */
@@ -1966,9 +1989,13 @@ function applyEventSlot(
 	if (typeof value !== "function") return;
 	// `@longpress`, `@pan`, `@swipe`: recognized from pointer events, as orbit
 	// recognizes them on the phone.
-	if (isGestureName(slot.event)) {
+	const { type, modifiers } = eventBinding(slot.event);
+	if (isGestureName(type)) {
+		let spent = false;
 		cleanups.push(
-			bindGesture(el, slot.event, (event) => {
+			bindGesture(el, type, (event) => {
+				if (spent) return;
+				spent = modifiers?.once === true;
 				Reflect.apply(value, el, [event]);
 			}),
 		);

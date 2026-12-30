@@ -15,8 +15,9 @@
  * Node-free / isomorphic: uses only `signal`/`effect` and the string renderer.
  */
 
+import { collectBuilt } from "./component.js";
 import { withIdScope } from "./id.js";
-import { effect, isSignal } from "./reactive.js";
+import { effect, endAll, isSignal } from "./reactive.js";
 import { renderRetaining } from "./ssr.js";
 import { prepareTemplate } from "./templateScanner.js";
 import type { TemplateResult } from "./types.js";
@@ -70,11 +71,15 @@ export function mountLiveSession(
 	factory: () => LiveComponentDefinition,
 	idScope = "",
 ): LiveSession {
+	/** What ends the components of the view, gathered as they are built. */
+	const owned = new Set<() => void>();
 	// The session owns its id namespace, so every pass that can mint one — the
 	// factory here, and any render below — is inside it. The client rebuilds the
 	// same view under the same namespace, keyed off the session id it was handed
 	// in the mount response.
-	const { view, handlers = {} } = withIdScope(idScope, factory);
+	const { view, handlers = {} } = withIdScope(idScope, () =>
+		collectBuilt(owned, factory),
+	);
 	const listeners = new Set<(patch: SlotPatch[]) => void>();
 	// slot → latest value. `pending` = current (un-flushed) batch; `buffer` =
 	// accumulated for pull consumers. Both keyed by slot so repeated writes in
@@ -83,8 +88,6 @@ export function mountLiveSession(
 	const buffer = new Map<number, string>();
 	/** slot → the value the client holds: what was rendered, then each flushed patch. */
 	const delivered = new Map<number, string>();
-	/** The disposers of the view's components, gathered as it is rendered. */
-	const owned = new Set<() => void>();
 	let priming = true;
 	let flushScheduled = false;
 
@@ -171,7 +174,7 @@ export function mountLiveSession(
 		},
 		dispose() {
 			for (const stop of stops) stop();
-			for (const end of owned) end();
+			endAll(owned);
 			owned.clear();
 			listeners.clear();
 			pending.clear();

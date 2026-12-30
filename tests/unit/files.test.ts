@@ -66,6 +66,22 @@ describe("aurora > files > saving", () => {
 		expect(revoke).toHaveBeenCalledWith("blob:x");
 	});
 
+	it("the page does not see a click", () => {
+		vi.mocked(HTMLAnchorElement.prototype.click).mockRestore();
+		const seen = vi.fn((event: Event) => event.preventDefault());
+		for (const capture of [true, false]) {
+			window.addEventListener("click", seen, capture);
+		}
+		try {
+			saveFile("a.txt", "a");
+			expect(seen).not.toHaveBeenCalled();
+		} finally {
+			for (const capture of [true, false]) {
+				window.removeEventListener("click", seen, capture);
+			}
+		}
+	});
+
 	it("download falls back to `filename`, then to the URL", async () => {
 		answer(new Response("x"));
 		await new HttpClient().download("/d/1", { filename: "mine.pdf" });

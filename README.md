@@ -223,7 +223,8 @@ html`<form @submit.prevent=${save}>
 They combine in any order: filters come first, so `@keydown.prevent.enter`
 leaves the other keys alone. A key pressed to accept a character being composed
 (Japanese, Chinese…) does not count. A name that ends in anything else is an
-event of your own, listened to whole: `@app.saved`.
+event of your own, listened to whole: `@app.saved`. On a gesture (`@longpress`,
+`@pan`, `@swipe`), only `.once` applies.
 
 `hotkey` is for the whole page, and ends with the component:
 
@@ -233,10 +234,11 @@ hotkey(['/', 'mod+f'], (event) => field()?.focus())
 ```
 
 It takes the same names, plus letters, digits, signs, `f1` to `f12` and `plus`
-for the `+` key. It wants exactly the keys written, and prevents what the browser
-does with them. By default it does not fire while an input method composes a
-character, nor again while the keys are held, nor, without Ctrl, Cmd or Alt,
-while the person types in a field. The options `composing`, `repeat`, `typing`
+for the `+` key. Write a sign as itself, not the keys that type it: `mod+?`, not
+`mod+shift+/`, since each keyboard types it its own way. It wants exactly the keys
+written, and prevents what the browser does with them. By default it does not
+fire while an input method composes a character, nor again while the keys are
+held, nor, without Ctrl, Cmd or Alt, while the person types in a field. The options `composing`, `repeat`, `typing`
 and `prevent` change each of these.
 
 A name aurora does not know is reported in the console in development.

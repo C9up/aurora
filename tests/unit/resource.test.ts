@@ -273,6 +273,92 @@ describe("aurora > resource", () => {
 		});
 	});
 
+	it.each([Number.POSITIVE_INFINITY, () => Number.NaN])(
+		"a delay that is no number of ms is no refresh, and is reported",
+		async (every) => {
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+			Reflect.set(globalThis, "__AURORA_DEV__", true);
+			const load = vi.fn(async () => 1);
+			const { unmount } = mounted(() => resource(load, { every }));
+			await vi.advanceTimersByTimeAsync(50);
+			Reflect.deleteProperty(globalThis, "__AURORA_DEV__");
+			expect(load).toHaveBeenCalledTimes(1);
+			expect(warn).toHaveBeenCalledTimes(1);
+			unmount();
+		},
+	);
+
+	it("a delay too long for a timer is not one of 0", async () => {
+		const wait = vi.spyOn(globalThis, "setTimeout");
+		const { unmount } = mounted(() =>
+			resource(async () => 1, { every: 2 ** 40 }),
+		);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(wait.mock.calls.map((call) => call[1])).toContain(2 ** 31 - 1);
+		unmount();
+	});
+
+	it("a reload another replaces resolves with that one", async () => {
+		const { call, load } = manual<string>();
+		const { res, unmount } = mounted(() => resource(() => 1, load));
+		let ended = 0;
+		void res.reload().then(() => ended++);
+		void res.reload().then(() => ended++);
+		await call(1).answer("old");
+		expect([ended, res.data()]).toEqual([0, null]);
+		await call(2).answer("new");
+		expect([ended, res.data()]).toEqual([2, "new"]);
+		unmount();
+	});
+
+	it("a reload resolves when the source pauses or the component goes", async () => {
+		const { load } = manual<string>();
+		const on = signal(true);
+		const { res, unmount } = mounted(() => resource(on, load));
+		const paused = res.reload();
+		on(false);
+		await paused;
+		on(true);
+		const gone = res.reload();
+		unmount();
+		await gone;
+		await res.reload();
+	});
+
+	it("data that cannot be compared is new data", async () => {
+		// A child that knows its parent. `toJSON` for the page that shows it.
+		const tree = () => {
+			const node: { self?: unknown } = {};
+			const toJSON = () => "tree";
+			Object.defineProperty(node, "toJSON", { value: toJSON });
+			node.self = node;
+			return node;
+		};
+		const { res, unmount } = mounted(() =>
+			resource(async () => tree(), { initial: tree() }),
+		);
+		const before = res.data();
+		await res.reload();
+		expect(res.data()).not.toBe(before);
+		expect([res.loading(), res.error()]).toEqual([false, null]);
+		unmount();
+	});
+
+	it("a comparison that throws is an error like another", async () => {
+		const broken = new Error("equals");
+		const { res, unmount } = mounted(() =>
+			resource(async () => 2, {
+				initial: 1,
+				equals: () => {
+					throw broken;
+				},
+			}),
+		);
+		await res.reload();
+		expect([res.loading(), res.error()]).toEqual([false, broken]);
+		unmount();
+	});
+
 	it("equal data re-runs nothing that reads it", async () => {
 		const api = manual<Array<{ id: number }>>();
 		mounted(() => resource((c) => api.load(null, c), { every: 100 }));

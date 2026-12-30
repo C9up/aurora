@@ -187,6 +187,43 @@ describe("aurora > http > upload", () => {
 		expect(FakeXhr.sent).toEqual([]);
 	});
 
+	it("the timeout and the signal cover the answer's body too", async () => {
+		vi.stubGlobal("XMLHttpRequest", undefined);
+		// Its headers come at once, its body never ends, as `fetch` has it.
+		vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+			const body = new ReadableStream({
+				start(stream) {
+					init.signal?.addEventListener("abort", () =>
+						stream.error(init.signal?.reason),
+					);
+				},
+			});
+			return new Response(body);
+		});
+		const client = new HttpClient();
+		await expect(
+			client.upload("/d", { file }, { timeout: 20 }),
+		).rejects.toMatchObject({ name: "TimeoutError" });
+
+		const controller = new AbortController();
+		const sending = client.upload("/d", {}, { signal: controller.signal });
+		await vi.waitFor(() => expect(sending.progress()).toBe(1));
+		controller.abort();
+		expect(isAbortError(await sending.catch((e: unknown) => e))).toBe(true);
+	});
+
+	it("rejects when the token cannot be read, as every other request", async () => {
+		const client = new HttpClient({
+			token: () => {
+				throw new Error("no storage");
+			},
+		});
+		const sending = client.upload("/d", { file });
+		expect(sending.progress()).toBe(0);
+		await expect(sending).rejects.toThrow("no storage");
+		expect(FakeXhr.sent).toEqual([]);
+	});
+
 	it("is a task of command()", async () => {
 		const client = new HttpClient();
 		const send = command((f: File) =>

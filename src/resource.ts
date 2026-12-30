@@ -17,6 +17,7 @@
  */
 
 import { whenMounted } from "./component.js";
+import { isDevelopmentPage } from "./developmentPage.js";
 import { isPageHidden, onPageVisibility } from "./pageVisibility.js";
 import {
 	batch,
@@ -68,8 +69,9 @@ export interface Resource<T> {
 	 */
 	readonly loading: ReadSignal<boolean>;
 	/**
-	 * Load now. Resolves once a load has ended, well or not. Does nothing while
-	 * the source is paused, or once the component is gone.
+	 * Load now. Resolves once a load has ended, well or not: this one, or the one
+	 * that replaced it. Does nothing while the source is paused, or once the
+	 * component is gone; a load they stop is over too.
 	 */
 	reload(): Promise<void>;
 }
@@ -124,10 +126,25 @@ function isPaused(input: unknown): input is Paused {
 	return input === null || input === undefined || input === false;
 }
 
+/** The longest a timer can wait. Past it, it would not wait at all. */
+const MAX_WAIT = 2 ** 31 - 1;
+
+/**
+ * Data too deep to compare, such as a tree whose nodes know their parent, is
+ * new data.
+ */
+function sameContent(a: unknown, b: unknown): boolean {
+	try {
+		return sameData(a, b);
+	} catch {
+		return false;
+	}
+}
+
 function build<S, T>(
 	source: () => S,
 	load: Loader<S, T>,
-	{ initial, every, equals = sameData }: ResourceOptions<T>,
+	{ initial, every, equals = sameContent }: ResourceOptions<T>,
 ): Resource<T | null> {
 	const data = signal<T | null>(initial ?? null, {
 		equals: (a, b) => a === b || (a !== null && b !== null && equals(a, b)),
@@ -144,6 +161,11 @@ function build<S, T>(
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	/** A refresh came due while the page was hidden. */
 	let due = false;
+	/** Who waits for a `reload()`: told when a load ends, or none will. */
+	const waiting: Array<() => void> = [];
+	const tell = (): void => {
+		for (const resolve of waiting.splice(0)) resolve();
+	};
 
 	const halt = (): void => {
 		clearTimeout(timer);
@@ -159,7 +181,16 @@ function build<S, T>(
 
 	const plan = (): void => {
 		const wait = typeof every === "function" ? every(data()) : every;
-		if (wait !== undefined && wait !== null) timer = setTimeout(refresh, wait);
+		if (wait === undefined || wait === null) return;
+		// A timer takes `NaN` and `Infinity` for 0, and would never let go of the
+		// server.
+		if (Number.isFinite(wait)) {
+			timer = setTimeout(refresh, Math.min(wait, MAX_WAIT));
+		} else if (isDevelopmentPage()) {
+			console.warn(
+				`[aurora] resource: \`every\` is ${wait}, not a number of ms, so nothing is refreshed — use null to say so`,
+			);
+		}
 	};
 
 	async function run(waited: boolean): Promise<void> {
@@ -191,10 +222,16 @@ function build<S, T>(
 		running = undefined;
 		try {
 			batch(() => {
-				settle();
+				try {
+					settle();
+				} catch (failure) {
+					// The app's `equals`.
+					error(() => failure);
+				}
 				loading(false);
 			});
 		} finally {
+			tell();
 			// What reads the data may have paused it, or asked for another load.
 			if (!ended && running === undefined && !isPaused(input)) {
 				clearTimeout(timer);
@@ -204,11 +241,12 @@ function build<S, T>(
 	}
 
 	const change = (next: S): void => {
-		const same = !isPaused(input) && sameData(input, next);
+		const same = !isPaused(input) && sameContent(input, next);
 		input = next;
 		if (isPaused(next)) {
 			halt();
 			loading(false);
+			tell();
 		} else if (given) {
 			given = false;
 			plan();
@@ -234,6 +272,7 @@ function build<S, T>(
 	onDispose(() => {
 		ended = true;
 		halt();
+		tell();
 		for (const stop of stops) stop();
 	});
 	if (!serverRender.active) whenMounted(start);
@@ -245,7 +284,10 @@ function build<S, T>(
 		reload: async () => {
 			// Not mounted yet: mounting will load, even over data that was given.
 			if (!started) given = false;
-			else await untrack(() => run(true));
+			if (!started || ended || isPaused(input)) return;
+			const over = new Promise<void>((resolve) => waiting.push(resolve));
+			void untrack(() => run(true));
+			await over;
 		},
 	};
 }

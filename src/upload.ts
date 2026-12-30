@@ -8,7 +8,7 @@
  */
 
 import { E_AURORA_UPLOAD_FIELD } from "./errors.js";
-import { type ReadSignal, type Signal, signal } from "./reactive.js";
+import type { Signal } from "./reactive.js";
 
 type UploadScalar = Blob | string | number | boolean | null | undefined;
 
@@ -31,27 +31,16 @@ export interface FormRequest {
 	readonly fields: UploadFields | FormData;
 }
 
-export interface SendingForm {
-	readonly response: Promise<Response>;
-	readonly progress: ReadSignal<number>;
-	readonly abort: () => void;
-}
-
-export function sendForm(request: FormRequest): SendingForm {
-	const progress = signal(0);
-	const giveUp = new AbortController();
-	return {
-		response: send(request, progress, giveUp),
-		progress,
-		abort: () => giveUp.abort(),
-	};
-}
-
-async function send(
+/**
+ * Send the form and `read` its answer. The timeout and the signals cover both: a
+ * body can stall once its headers are here.
+ */
+export async function sendForm<T>(
 	request: FormRequest,
 	progress: Signal<number>,
 	giveUp: AbortController,
-): Promise<Response> {
+	read: (response: Response) => Promise<T>,
+): Promise<T> {
 	// One signal for the three ways to stop, let go of once it is over: the
 	// caller's may live as long as the page.
 	const outer = request.signal;
@@ -83,7 +72,7 @@ async function send(
 					})
 				: await sendMeasured(request, form, progress, giveUp.signal);
 		progress(1);
-		return response;
+		return await read(response);
 	} finally {
 		clearTimeout(timer);
 		outer?.removeEventListener("abort", relay);

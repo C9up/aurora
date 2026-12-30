@@ -41,7 +41,7 @@ export function isHeldKey(name: string): name is HeldKey {
 let apple: boolean | undefined;
 
 /** Is this a Mac, an iPhone or an iPad, where shortcuts take Cmd? */
-function isApple(): boolean {
+export function isApple(): boolean {
 	apple ??=
 		typeof navigator !== "undefined" &&
 		/mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent);

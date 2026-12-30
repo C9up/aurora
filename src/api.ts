@@ -87,11 +87,31 @@ class SessionWatch {
 		try {
 			return await send();
 		} catch (error) {
-			if (session === this.#session && this.#isOver(error)) {
+			if (session === this.#session && this.#says(error)) {
 				this.#session++;
 				this.#report(error);
 			}
 			throw error;
+		}
+	}
+
+	/** The same watch, but for what `options` gives. */
+	with({
+		onUnauthorized = this.#tell,
+		isUnauthorized = this.#isOver,
+	}: ApiOptions): SessionWatch {
+		if (onUnauthorized === this.#tell && isUnauthorized === this.#isOver) {
+			return this;
+		}
+		return new SessionWatch({ onUnauthorized, isUnauthorized });
+	}
+
+	#says(error: unknown): boolean {
+		try {
+			return this.#isOver(error);
+		} catch (failure) {
+			console.error("[aurora] isUnauthorized failed:", failure);
+			return false;
 		}
 	}
 
@@ -118,7 +138,12 @@ export class Api extends HttpClient {
 		super(options);
 		this.#rpcUrl = options.rpcUrl ?? "/rpc";
 		this.#watch = watch;
-		this.#rpc = createRpcClient({ url: this.#rpcUrl, http: this });
+		this.#rpc = createRpcClient({
+			url: this.#rpcUrl,
+			http: this,
+			// `call` follows it, and knows if it is to be told.
+			onUnauthorized: false,
+		});
 	}
 
 	/** Call an RPC method: `api.call<Client[]>("client.list", { page: 1 })`. */
@@ -148,20 +173,21 @@ export class Api extends HttpClient {
 
 	/**
 	 * See {@link HttpClient.extend}. On the same origin, the session is the same
-	 * one, and so is what is told of it.
+	 * one: `onUnauthorized` and `isUnauthorized` are inherited, each unless given.
 	 */
 	override extend(options: ApiOptions): Api {
 		const derived = this.derive(options);
-		const sameWatch =
-			derived.keepCredentials &&
-			options.onUnauthorized === undefined &&
-			options.isUnauthorized === undefined;
 		const next: ApiOptions = {
 			rpcUrl: this.#rpcUrl,
 			...options,
 			...derived.options,
 		};
-		return new Api(next, sameWatch ? this.#watch : new SessionWatch(options));
+		return new Api(
+			next,
+			derived.keepCredentials
+				? this.#watch.with(options)
+				: new SessionWatch(options),
+		);
 	}
 
 	/** @internal */
@@ -169,10 +195,7 @@ export class Api extends HttpClient {
 		request: TrackedRequest,
 		send: () => Promise<T>,
 	): Promise<T> {
-		// An RPC call is followed by `call`, which knows if it is to be told.
-		const untold =
-			request.quiet || request.foreign || request.url === this.#rpcUrl;
-		return untold ? send() : this.#watch.follow(send);
+		return request.quiet || request.foreign ? send() : this.#watch.follow(send);
 	}
 }
 

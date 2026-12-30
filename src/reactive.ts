@@ -110,6 +110,8 @@ interface Computation {
 	 * and the child never runs against a state its parent is removing.
 	 */
 	readonly depth: number;
+	/** The component whose setup created it, directly or inside another. */
+	readonly home: Home | undefined;
 	/** What reads a memo subscribes to. Undefined for an effect, which nothing reads. */
 	node: Dependency | undefined;
 	state: Freshness;
@@ -169,6 +171,24 @@ export type Owner = Array<() => void> | OwnerScope;
 /** @internal See {@link Owner}. */
 export interface OwnerScope {
 	owned: Array<() => void> | undefined;
+	readonly home?: Home | undefined;
+}
+
+/** @internal A component, as what its setup creates knows it. */
+export interface Home {
+	/** Run `start` once it is mounted: now, if it is. */
+	whenMounted(start: () => void): void;
+}
+
+/**
+ * @internal The component what is created now belongs to: the one whose setup
+ * is running, or whose effect is — then or since. Undefined anywhere else, an
+ * effect of nobody run again during a setup included.
+ */
+export function currentHome(): Home | undefined {
+	return currentOwner === undefined || Array.isArray(currentOwner)
+		? undefined
+		: currentOwner.home;
 }
 
 /** Have `end` run when the ambient owner ends. Nothing at top level. */
@@ -189,6 +209,20 @@ export function setOwner(owner: Owner | undefined): Owner | undefined {
 	const prev = currentOwner;
 	currentOwner = owner;
 	return prev;
+}
+
+/**
+ * @internal Run every one of `ends`, even when one of them throws: what the
+ * others hold (a listener, a timer, a subscription) must be let go of too.
+ */
+export function endAll(ends: Iterable<() => void>): void {
+	for (const end of ends) {
+		try {
+			end();
+		} catch (error) {
+			console.error("[aurora] a cleanup threw", error);
+		}
+	}
 }
 
 /** Register `dep` as read by the observer running now, if one tracks. */
@@ -361,6 +395,7 @@ function createComputation(
 		cleanups: undefined,
 		owned: undefined,
 		depth: running === undefined ? 0 : running.depth + 1,
+		home: currentHome(),
 		node: undefined,
 		state: CLEAN,
 		disposed: false,
@@ -666,7 +701,7 @@ function disposeOwned(c: Computation): void {
 	const { owned } = c;
 	if (owned === undefined) return;
 	c.owned = undefined;
-	for (const end of owned) end();
+	endAll(owned);
 }
 
 /** Unsubscribe `c` from everything its last run read. */

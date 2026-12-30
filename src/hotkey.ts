@@ -7,6 +7,7 @@
 import { isDevelopmentPage } from "./developmentPage.js";
 import {
 	type HeldKey,
+	isApple,
 	isComposing,
 	isHeld,
 	isHeldKey,
@@ -36,8 +37,7 @@ interface Combination {
 	/** `KeyboardEvent.key`, in lower case. */
 	readonly key: string;
 	readonly held: ReadonlySet<Exclude<HeldKey, "mod">>;
-	/** A sign (`?`) is typed with Shift on one keyboard and without on another. */
-	readonly anyShift: boolean;
+	readonly sign: boolean;
 }
 
 /**
@@ -51,7 +51,9 @@ interface Combination {
  * sign, `f1`–`f12`, `enter`, `escape`, `space`, `tab`, `backspace`, `delete`,
  * `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `plus`.
  *
- * Exactly these: `mod+k` is not `mod+shift+k`.
+ * Exactly these: `mod+k` is not `mod+shift+k`. A sign is written as itself,
+ * `mod+?` and not `mod+shift+/`: the key that types it is not the same on every
+ * keyboard.
  */
 export function hotkey(
 	keys: string | readonly string[],
@@ -62,20 +64,26 @@ export function hotkey(
 	for (const written of typeof keys === "string" ? [keys] : keys) {
 		const combination = parse(written);
 		if (combination !== undefined) combinations.push(combination);
-		else if (isDevelopmentPage()) {
+		if (!isDevelopmentPage()) continue;
+		if (combination === undefined) {
 			console.warn(
 				`[aurora] hotkey("${written}"): not a key aurora knows, so it never fires`,
+			);
+		} else if (combination.sign && combination.held.has("shift")) {
+			console.warn(
+				`[aurora] hotkey("${written}"): what Shift types with this key depends on the keyboard — write the sign itself, such as "mod+?"`,
 			);
 		}
 	}
 	return on("document", "keydown", (event) => {
 		if (!isKeyboardEvent(event)) return;
-		if (event.repeat && options.repeat !== true) return;
 		if (isComposing(event) && options.composing !== true) return;
 		const pressed = combinations.find((c) => matches(event, c));
 		if (pressed === undefined) return;
 		if (options.typing !== true && isText(pressed) && isTyping(event)) return;
 		if (options.prevent !== false) event.preventDefault();
+		// After: held down, Ctrl+S must not open what the browser has for it.
+		if (event.repeat && options.repeat !== true) return;
 		fn(event);
 	});
 }
@@ -97,33 +105,47 @@ function parse(written: string): Combination | undefined {
 			: undefined);
 	if (key === undefined) return undefined;
 	const sign = key.length === 1 && key !== " " && !/[\p{L}\d]/u.test(key);
-	return { key, held, anyShift: sign && !held.has("shift") };
+	return { key, held, sign };
 }
 
 const HELD = ["ctrl", "meta", "alt", "shift"] as const;
 
 function matches(event: KeyboardEvent, combination: Combination): boolean {
-	const { held, anyShift } = combination;
+	const { key, held, sign } = combination;
+	const typed = event.key.toLowerCase() === key;
+	// The keys held to type the character itself are not part of the shortcut:
+	// `?` takes Shift on one keyboard and not on another, a French `6` takes it,
+	// `@` often takes AltGr, which Windows reads as Ctrl+Alt, or Option on a Mac.
+	const alone = held.size === 0;
+	const anyShift = sign ? !held.has("shift") : alone && /^\d$/.test(key);
+	const anyAlt = sign && alone && typed && typesWithAlt(event);
 	for (const name of HELD) {
 		if (name === "shift" && anyShift) continue;
+		if (anyAlt && (name === "alt" || name === "ctrl")) continue;
 		if (isHeld(event, name) !== held.has(name)) return false;
 	}
-	return isKey(event, combination.key);
+	// Alone, a key is the character it types: the French `-` is on the `6`.
+	return typed || (!alone && isPlace(event, key));
+}
+
+function typesWithAlt(event: KeyboardEvent): boolean {
+	return (
+		event.getModifierState("AltGraph") ||
+		(isApple() && event.altKey && !event.ctrlKey)
+	);
 }
 
 /**
- * Is `key` the one pressed? By what it types, and by where it is when that says
+ * Is `key` the one pressed, by where it is? For when what it types says
  * nothing: Ctrl+K on a Russian keyboard types `л`, Alt+K on a Mac `˚`, and the
  * `1` of a French one `&`.
  */
-function isKey(event: KeyboardEvent, key: string): boolean {
-	const typed = event.key.toLowerCase();
-	if (typed === key) return true;
+function isPlace(event: KeyboardEvent, key: string): boolean {
 	// AltGr reads as Ctrl+Alt, and types a character of its own.
 	if (event.getModifierState("AltGraph")) return false;
 	if (/^\d$/.test(key)) return event.code === `Digit${key}`;
 	if (!/^[a-z]$/.test(key)) return false;
-	const latin = /^[ -~]$/.test(typed);
+	const latin = /^[ -~]$/.test(event.key);
 	return !latin && event.code === `Key${key.toUpperCase()}`;
 }
 

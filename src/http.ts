@@ -23,13 +23,13 @@
 
 import { E_AURORA_HTTP_REQUEST_FAILED, E_AURORA_NO_BROWSER } from "./errors.js";
 import { fileNameFrom, fileNameFromUrl, saveFile } from "./files.js";
-import type { ReadSignal } from "./reactive.js";
+import { type ReadSignal, signal } from "./reactive.js";
 import {
 	carriesOwnAuthority,
 	isCrossOriginRequest,
 	isSameBaseOrigin,
 } from "./requestOrigin.js";
-import { sendForm, type UploadFields } from "./upload.js";
+import { type FormRequest, sendForm, type UploadFields } from "./upload.js";
 import { type XsrfOptions, xsrfHeaderFor } from "./xsrf.js";
 
 export interface HttpClientOptions extends XsrfOptions {
@@ -139,8 +139,6 @@ export interface HttpDownloadOptions extends HttpBlobOptions {
 
 /** What {@link HttpClient.track} knows of a request. */
 export interface TrackedRequest {
-	/** The URL as the caller wrote it. */
-	readonly url: string;
 	/** Does it leave the client's own origin, without its credentials? */
 	readonly foreign: boolean;
 	/** The caller asked that a refusal not be told. */
@@ -247,13 +245,16 @@ function combineSignals(
 	return controller.signal;
 }
 
+/** `application/json`, and the types written in it: `application/problem+json`. */
+const JSON_TYPE = /(?:application\/|\+)json\s*(?:[;,]|$)/i;
+
 /** Parse a response by content-type; `null` for empty / no-content bodies. */
 async function parseBody(response: Response): Promise<unknown> {
 	if (response.status === 204 || response.status === 205) return null;
 	const type = response.headers.get("content-type") ?? "";
 	const text = await response.text();
 	if (text === "") return null;
-	if (type.includes("application/json")) return JSON.parse(text);
+	if (JSON_TYPE.test(type)) return JSON.parse(text);
 	return text;
 }
 
@@ -380,22 +381,26 @@ export class HttpClient {
 		fields: UploadFields | FormData,
 		options: HttpUploadOptions<T> = {},
 	): Upload<T> {
-		const request = this.#prepare(url, options);
-		// The browser writes this one, with the boundary it chose.
-		deleteHeader(request.headers, "content-type");
-		const sending = sendForm({
-			...request,
-			method: options.method ?? "POST",
-			fields,
-			signal: options.signal,
-		});
-		const answer = this.#tracked(url, request, options, async () =>
-			readAnswer(await sending.response, options.parse),
-		);
-		return Object.assign(answer, {
-			progress: sending.progress,
-			abort: sending.abort,
-		});
+		const progress = signal(0);
+		const giveUp = new AbortController();
+		// Async, so that a `token` that throws rejects as it does for `post`.
+		const send = async (): Promise<T> => {
+			const request = this.#prepare(url, options);
+			// The browser writes this one, with the boundary it chose.
+			deleteHeader(request.headers, "content-type");
+			const form: FormRequest = {
+				...request,
+				method: options.method ?? "POST",
+				fields,
+				signal: options.signal,
+			};
+			return this.#tracked(request, options, () =>
+				sendForm(form, progress, giveUp, (response) =>
+					readAnswer(response, options.parse),
+				),
+			);
+		};
+		return Object.assign(send(), { progress, abort: () => giveUp.abort() });
 	}
 
 	/**
@@ -408,7 +413,7 @@ export class HttpClient {
 	): Promise<ReceivedFile> {
 		const { method = "GET", body, ...rest } = options;
 		const request = this.#prepare(url, rest);
-		return this.#tracked(url, request, rest, async () => {
+		return this.#tracked(request, rest, async () => {
 			const response = await this.#fetch(method, request, body, rest);
 			if (!response.ok) throw await refusal(response);
 			const blob = await response.blob();
@@ -537,13 +542,12 @@ export class HttpClient {
 	}
 
 	#tracked<T>(
-		url: string,
 		request: PreparedRequest,
 		options: HttpRequestOptions<never> | HttpRequestOptions<T>,
 		send: () => Promise<T>,
 	): Promise<T> {
 		const quiet = options.onUnauthorized === false;
-		return this.track({ url, foreign: request.foreign, quiet }, send);
+		return this.track({ foreign: request.foreign, quiet }, send);
 	}
 
 	#resolveToken(override?: string | null): string | null | undefined {
@@ -672,7 +676,7 @@ export class HttpClient {
 		options: HttpRequestOptions<T> = {},
 	): Promise<T> {
 		const request = this.#prepare(url, options);
-		return this.#tracked(url, request, options, async () =>
+		return this.#tracked(request, options, async () =>
 			readAnswer(
 				await this.#fetch(method, request, body, options),
 				options.parse,

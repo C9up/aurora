@@ -11,7 +11,13 @@
  * Host-free: what `el` is belongs to the renderer that calls `bindRef`.
  */
 
-import { isSignal, type ReadSignal, setOwner, signal } from "./reactive.js";
+import {
+	endAll,
+	isSignal,
+	type ReadSignal,
+	setOwner,
+	signal,
+} from "./reactive.js";
 import type { Disposer } from "./types.js";
 
 /**
@@ -52,7 +58,7 @@ export function bindRef(
 	let waiting = true;
 	cleanups.push(() => {
 		waiting = false;
-		for (const end of owned.splice(0)) end();
+		endAll(owned.splice(0));
 	});
 	return () => {
 		if (!waiting) return;

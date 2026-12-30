@@ -9,11 +9,12 @@
  */
 
 import {
+	collectBuilt,
 	hasTemplateContext,
 	readComponentLifecycle,
 	runInTemplateContext,
 } from "./component.js";
-import { isSignal, readValue } from "./reactive.js";
+import { endAll, isSignal, readValue } from "./reactive.js";
 import { serverRender } from "./serverRender.js";
 import {
 	attributeSpelling,
@@ -82,7 +83,22 @@ export function renderToString(result: TemplateResult): string {
 		return renderRetaining(result, owned);
 	} finally {
 		serverRender.active = nested;
-		for (const dispose of owned) dispose();
+		endAll(owned);
+	}
+}
+
+/**
+ * @internal Build a page and turn it into a string. Ends every component built
+ * for it, those it does not show included.
+ */
+export async function buildToString(
+	build: () => TemplateResult | Promise<TemplateResult>,
+): Promise<string> {
+	const owned = new Set<() => void>();
+	try {
+		return renderToString(await collectBuilt(owned, build));
+	} finally {
+		endAll(owned);
 	}
 }
 
@@ -105,7 +121,7 @@ export function renderRetaining(
 	const saved = retained;
 	retained = owned;
 	try {
-		return stringifyTemplateResult(result);
+		return collectBuilt(owned, () => stringifyTemplateResult(result));
 	} finally {
 		retained = saved;
 	}
@@ -195,6 +211,7 @@ function stringifyTemplateResult(result: TemplateResult): string {
 	const lifecycle = readComponentLifecycle(result);
 	if (lifecycle !== undefined && retained !== undefined) {
 		for (const dispose of lifecycle.disposers) retained.add(dispose);
+		for (const builder of lifecycle.builders ?? []) builder.collect(retained);
 	}
 	if (!hasTemplateContext(result)) return stringifyTemplate(result);
 	return runInTemplateContext(result, () => stringifyTemplate(result));
