@@ -56,6 +56,9 @@ const GROUP_OF: Record<MotionKey, Group> = {
 	visible: "visibility",
 };
 
+/** `visible` shows above this, and hides at it. */
+const VISIBLE_ABOVE = 0.5;
+
 type GroupValues = Partial<Record<MotionKey, number>>;
 
 function groupFrame(group: Group, v: GroupValues): Keyframe {
@@ -67,7 +70,9 @@ function groupFrame(group: Group, v: GroupValues): Keyframe {
 		case "scale":
 			return { scale: String(v.scale ?? 1) };
 		case "visibility":
-			return { visibility: (v.visible ?? 1) > 0.5 ? "visible" : "hidden" };
+			return {
+				visibility: (v.visible ?? 1) > VISIBLE_ABOVE ? "visible" : "hidden",
+			};
 	}
 }
 
@@ -150,18 +155,37 @@ export function bindScrollDom(
 	el.addEventListener("scroll", onScroll, { passive: true });
 	// The range is what a scroll timeline's keyframes span: rebuild them when
 	// the container or its content changes size.
-	let observer: ResizeObserver | undefined;
+	const rangeChanged = (): void => {
+		for (const watcher of [...(rangeWatchers.get(root) ?? [])]) watcher();
+	};
+	let sizes: ResizeObserver | undefined;
+	let children: MutationObserver | undefined;
 	if (timeline && typeof ResizeObserver === "function") {
-		observer = new ResizeObserver(() => {
-			for (const watcher of [...(rangeWatchers.get(root) ?? [])]) watcher();
+		const seen = new ResizeObserver(rangeChanged);
+		sizes = seen;
+		seen.observe(el);
+		for (const child of Array.from(el.children)) seen.observe(child);
+		// A row added later lengthens the content without resizing any of these.
+		children = new MutationObserver((records) => {
+			for (const { addedNodes, removedNodes } of records) {
+				for (const node of removedNodes) {
+					if (node instanceof Element) seen.unobserve(node);
+				}
+				for (const node of addedNodes) {
+					if (node instanceof Element && node.parentNode === el) {
+						seen.observe(node);
+					}
+				}
+			}
+			rangeChanged();
 		});
-		observer.observe(el);
-		for (const child of Array.from(el.children)) observer.observe(child);
+		children.observe(el, { childList: true });
 	}
-	for (const watcher of [...(rangeWatchers.get(root) ?? [])]) watcher();
+	rangeChanged();
 	cleanups.push(() => {
 		el.removeEventListener("scroll", onScroll);
-		observer?.disconnect();
+		sizes?.disconnect();
+		children?.disconnect();
 		if (scrollers.get(root) === el) scrollers.delete(root);
 	});
 }
@@ -253,7 +277,13 @@ function bindAnimated(
 	});
 }
 
-/** Keyframes over the scroll range, on the container's scroll timeline. */
+/**
+ * Keyframes over the scroll range, on the container's scroll timeline.
+ *
+ * The browser draws a straight line between two keyframes, and interpolations
+ * are straight lines between their bends: a keyframe at each bend, and nowhere
+ * else, gives the exact curve whatever the length of the content.
+ */
 function scrollAnimation(
 	el: Element,
 	group: Group,
@@ -263,27 +293,60 @@ function scrollAnimation(
 	ScrollTimeline: ScrollTimelineConstructor,
 ): Animation {
 	const range = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-	const steps = range === 0 ? 0 : 32;
-	const keyframes: Keyframe[] = [];
-	for (let i = 0; i <= steps; i++) {
-		const offset = steps === 0 ? 0 : (i / steps) * range;
+	// A node fed by this container maps the offset; any other holds.
+	const isFed = (node: MotionNode): boolean =>
+		scrollers.get(m.root(node.tag)) === scroller;
+	const bends = new Set<number>();
+	for (const [key, node] of nodes) {
+		if (!isFed(node)) continue;
+		const levels = key === "visible" ? [VISIBLE_ABOVE] : [];
+		for (const bend of m.bends(node.tag, range, levels)) bends.add(bend);
+	}
+	/** The frame at `edge`, for the side of it where `inside` is. */
+	const frame = (edge: number, inside: number): Keyframe => {
 		const values: GroupValues = {};
 		for (const [key, node] of nodes) {
-			// A node fed by this container maps the offset; any other holds.
-			values[key] =
-				scrollers.get(m.root(node.tag)) === scroller
-					? m.map(node.tag, offset)
-					: m.read(node.tag);
+			if (!isFed(node)) values[key] = m.read(node.tag);
+			else if (key === "visible") values[key] = m.map(node.tag, inside);
+			else values[key] = valueBeside(m, node.tag, edge, inside);
 		}
-		keyframes.push({
+		return {
 			...groupFrame(group, values),
-			offset: steps === 0 ? 0 : i / steps,
-		});
+			offset: range === 0 ? 0 : edge / range,
+		};
+	};
+	const keyframes: Keyframe[] = [];
+	const edges = [0, ...[...bends].sort((a, b) => a - b), range];
+	// Two frames at each bend, one per side: they differ where the value jumps.
+	for (let i = 1; i < edges.length; i++) {
+		const lo = edges[i - 1] ?? 0;
+		const hi = edges[i] ?? 0;
+		const middle = (lo + hi) / 2;
+		keyframes.push(frame(lo, middle), frame(hi, middle));
 	}
 	return el.animate(keyframes, {
 		timeline: new ScrollTimeline({ source: scroller, axis: "block" }),
 		fill: "both",
 	});
+}
+
+/** A thousandth of a pixel, or of an opacity, does not show. */
+const INVISIBLE = 1e-3;
+
+/**
+ * The value of `tag` at `edge`, coming from `inside`. Where it jumps, the value
+ * at the very edge may be the other side's, so it is compared with one just
+ * inside.
+ */
+function valueBeside(
+	m: MotionModel,
+	tag: number,
+	edge: number,
+	inside: number,
+): number {
+	const at = m.map(tag, edge);
+	const beside = m.map(tag, edge + (inside - edge) * 1e-7);
+	return Math.abs(beside - at) < INVISIBLE ? at : beside;
 }
 
 /** Inline styles, per element: every bound key's current value. */
@@ -300,7 +363,7 @@ function writeInline(el: Element, values: Map<MotionKey, number>): void {
 	if (opacity !== undefined) style.opacity = String(opacity);
 	const visible = values.get("visible");
 	if (visible !== undefined) {
-		style.visibility = visible > 0.5 ? "visible" : "hidden";
+		style.visibility = visible > VISIBLE_ABOVE ? "visible" : "hidden";
 	}
 	const parts: string[] = [];
 	const tx = values.get("translateX");

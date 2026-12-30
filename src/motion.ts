@@ -224,6 +224,38 @@ export class MotionModel implements MotionDriver {
 		return interpolateNumber(this.map(node.input, x), node.from, node.to);
 	}
 
+	/**
+	 * Where, for a root between 0 and `end`, `tag` stops being a straight line:
+	 * each bend and each jump of its interpolations, and where it crosses one of
+	 * `levels`. In order, without 0 and `end`.
+	 */
+	bends(tag: number, end: number, levels: readonly number[] = []): number[] {
+		const node = this.#nodes.get(tag);
+		// The bends of an interpolation: its input's, and where the input crosses
+		// one of the breakpoints.
+		const own =
+			node?.kind === "interpolation"
+				? this.bends(node.input, end, node.from)
+				: [];
+		const edges = [0, ...own, end];
+		const found = new Set(own);
+		for (let i = 1; i < edges.length; i++) {
+			const lo = edges[i - 1] ?? 0;
+			const hi = edges[i] ?? 0;
+			// A line between the two, read inside: at an edge it may jump.
+			const x1 = lo + (hi - lo) / 4;
+			const x2 = hi - (hi - lo) / 4;
+			const y1 = this.map(tag, x1);
+			const y2 = this.map(tag, x2);
+			if (y1 === y2) continue;
+			for (const level of levels) {
+				const x = x1 + ((level - y1) / (y2 - y1)) * (x2 - x1);
+				if (x > lo + SAME_OFFSET && x < hi - SAME_OFFSET) found.add(x);
+			}
+		}
+		return [...found].sort((a, b) => a - b);
+	}
+
 	/** What the root value of `tag` does now. */
 	track(tag: number): MotionTrack {
 		const root = this.root(tag);
@@ -262,6 +294,9 @@ function ended(track: MotionTrack): boolean {
 	if (track.kind !== "samples" || track.loop) return false;
 	return now() - track.start >= track.samples.length * MOTION_FRAME_MS;
 }
+
+/** Offsets closer than this, in px, are one: rounding set them apart. */
+const SAME_OFFSET = 1e-6;
 
 /** A millionth of a frame, in frames: see {@link sampleAt}. */
 const FRAME_EPSILON = 1e-6;

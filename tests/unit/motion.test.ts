@@ -220,6 +220,44 @@ describe("motion bindings in the DOM", () => {
 		expect(scrolling?.options.timeline).toBeDefined();
 		expect(timelines[0]).toMatchObject({ axis: "block" });
 	});
+
+	it("has a keyframe on each side of every bend, whatever the length", () => {
+		Reflect.set(globalThis, "ScrollTimeline", class {});
+		const height = vi
+			.spyOn(Element.prototype, "scrollHeight", "get")
+			.mockReturnValue(100_000);
+		const y = new MotionValue(0);
+		const host = document.createElement("div");
+		render(
+			html`<header motion=${{
+				opacity: y.interpolate([0, 200], [1, 0.2]),
+				translateX: y
+					.interpolate([0, 400], [0, 1])
+					.interpolate([0.5, 1], [0, 8]),
+				translateY: y.interpolate([100, 100, 300], [0, 50, 50]),
+			}}></header>
+				<div class="list" scroll-y=${y}></div>`,
+			host,
+		);
+		height.mockRestore();
+		const faded = live("opacity")[0]?.keyframes ?? [];
+		expect(faded.map((frame) => frame.offset)).toEqual([0, 0.002, 0.002, 1]);
+		for (const [i, opacity] of [1, 0.2, 0.2, 0.2].entries()) {
+			expect(Number(faded[i]?.opacity)).toBeCloseTo(opacity, 9);
+		}
+		expect(live("translate")[0]?.keyframes).toEqual([
+			{ translate: "0px 0px", offset: 0 },
+			{ translate: "0px 0px", offset: 0.001 },
+			{ translate: "0px 50px", offset: 0.001 },
+			{ translate: "0px 50px", offset: 0.002 },
+			{ translate: "0px 50px", offset: 0.002 },
+			{ translate: "4px 50px", offset: 0.003 },
+			{ translate: "4px 50px", offset: 0.003 },
+			{ translate: "8px 50px", offset: 0.004 },
+			{ translate: "8px 50px", offset: 0.004 },
+			{ translate: "8px 50px", offset: 1 },
+		]);
+	});
 });
 
 describe("motion without the Web Animations API", () => {
