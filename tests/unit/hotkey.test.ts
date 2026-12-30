@@ -145,7 +145,9 @@ describe("aurora > hotkey", () => {
 		expect(fires("mod+k", "л", { ...ctrl, code: "KeyK" })).toBe(true);
 		expect(fires("alt+k", "˚", { altKey: true, code: "KeyK" })).toBe(true);
 		expect(fires("mod+1", "&", { ...ctrl, code: "Digit1" })).toBe(true);
+		expect(fires("k", "л", { code: "KeyK" })).toBe(true);
 		// Where Q is on another layout, A is typed: the letter wins.
+		expect(fires("q", "a", { code: "KeyQ" })).toBe(false);
 		expect(fires("mod+q", "a", { ...ctrl, code: "KeyQ" })).toBe(false);
 		// AltGr+E types €.
 		expect(

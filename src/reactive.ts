@@ -553,7 +553,10 @@ export function onDispose(fn: () => void): void {
  * or is disposed. An error it throws is swallowed, so the other cleanups run.
  *
  * On the server a component ends with the response, and so does this: `fn`
- * runs there too, for what its setup started.
+ * runs there too, for what its setup started. Except for a component that is
+ * not shown and that no render knows of: built outside any component, after an
+ * `await` or before `renderToString` is called. Build it inside a component, or
+ * where it is shown.
  *
  * Returns a function that runs `fn` now instead, once. Called where nothing
  * ends — an event handler, after an `await`, outside any component — `fn` only

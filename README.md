@@ -136,6 +136,11 @@ Use `onCleanup` for what setup starts on both sides, and `onMount` for what only
 a browser has, such as a listener on `window`. An error thrown by an `onCleanup`
 function is swallowed, so that the other cleanups still run.
 
+On the server, build a component inside another, or where it is shown. A page
+function that is no component, and that builds one after an `await` or for
+`renderToString(page())`, has to show it: if it does not, nothing ends it, and
+what its setup started stays for as long as the server runs.
+
 Called where nothing ends (an event handler, after an `await`, outside any
 component), the function does not run by itself. A page served by aurora in
 development warns about it in the console, once per place. With your own

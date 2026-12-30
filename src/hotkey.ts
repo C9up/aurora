@@ -124,8 +124,8 @@ function matches(event: KeyboardEvent, combination: Combination): boolean {
 		if (anyAlt && (name === "alt" || name === "ctrl")) continue;
 		if (isHeld(event, name) !== held.has(name)) return false;
 	}
-	// Alone, a key is the character it types: the French `-` is on the `6`.
-	return typed || (!alone && isPlace(event, key));
+	// Alone, a digit is the character it types: the French `-` is on the `6`.
+	return typed || (!(alone && /^\d$/.test(key)) && isPlace(event, key));
 }
 
 function typesWithAlt(event: KeyboardEvent): boolean {

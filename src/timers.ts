@@ -18,7 +18,7 @@
  */
 
 import { whenMounted } from "./component.js";
-import { onDispose, untrack } from "./reactive.js";
+import { currentHome, onDispose, untrack } from "./reactive.js";
 import { serverRender } from "./serverRender.js";
 import type { Disposer } from "./types.js";
 
@@ -90,40 +90,48 @@ export interface Debounced<TArgs extends unknown[]> {
 /**
  * `fn`, called `ms` after the last call, with that call's arguments. Once the
  * scope it was made in ends, a waiting call is dropped and later ones do
- * nothing.
+ * nothing. A call made in a component's setup counts from the mount on.
  */
 export function debounce<TArgs extends unknown[]>(
 	fn: (...args: TArgs) => unknown,
 	ms: number,
 ): Debounced<TArgs> {
+	const made = currentHome();
 	let timer: Timer | undefined;
 	let waiting: TArgs | undefined;
 	let ended = false;
-	let mounted = false;
-	/** Wait from now on, or from the mount on for a call made in the setup. */
-	const wait = (): void => {
-		if (mounted && !ended) timer = setTimeout(flush, ms);
-	};
-	whenMounted(() => {
-		mounted = true;
-		if (waiting !== undefined) wait();
-	});
+	/** Calls and cancellations, counted: of two, the later one stands. */
+	let count = 0;
+	let standing = 0;
 
-	const cancel = (): void => {
+	const clear = (): void => {
 		clearTimeout(timer);
 		waiting = undefined;
+	};
+	const cancel = (): void => {
+		standing = ++count;
+		clear();
 	};
 	const flush = (): void => {
 		const args = waiting;
 		// Before the call: `fn` may call itself back.
-		cancel();
+		clear();
 		if (args !== undefined) untrack(() => fn(...args));
 	};
 	const call = (...args: TArgs): void => {
 		if (ended || serverRender.active) return;
-		clearTimeout(timer);
-		waiting = args;
-		wait();
+		const turn = ++count;
+		const wait = (): void => {
+			if (ended || turn < standing) return;
+			standing = turn;
+			clearTimeout(timer);
+			waiting = args;
+			timer = setTimeout(flush, ms);
+		};
+		// Shared by components, it belongs to none: the one that calls it counts.
+		const home = currentHome() ?? made;
+		if (home === undefined) wait();
+		else home.whenMounted(wait);
 	};
 	onDispose(() => {
 		ended = true;

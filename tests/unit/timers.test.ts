@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as core from "../../src/core.js";
 import {
+	auroraRoute,
 	component,
 	debounce,
 	effect,
@@ -15,6 +16,7 @@ import {
 	signal,
 	timeout,
 } from "../../src/index.js";
+import type { AuroraResponse } from "../../src/route.js";
 
 let host: HTMLElement;
 
@@ -215,6 +217,55 @@ describe("aurora > debounce", () => {
 		unmount();
 	});
 
+	it("shared by components, waits for the one that calls it to mount", () => {
+		const put = vi.fn();
+		const draft = signal("a");
+		const persist = debounce(put, 5);
+		const Editor = component(() => {
+			effect(() => persist(draft()));
+			return html`<p>${draft}</p>`;
+		});
+		const shown = Editor();
+		Editor();
+		expect(vi.getTimerCount()).toBe(0);
+		const unmount = render(shown, document.createElement("div"));
+		vi.advanceTimersByTime(5);
+		expect(put.mock.calls).toEqual([["a"]]);
+		draft("b");
+		draft("c");
+		vi.advanceTimersByTime(5);
+		expect(put.mock.calls).toEqual([["a"], ["c"]]);
+		unmount();
+	});
+
+	it("keeps the last call when an earlier one was waiting for a mount", () => {
+		const put = vi.fn();
+		const persist = debounce(put, 5);
+		const Page = component(() => {
+			persist("setup");
+			return html`<p>x</p>`;
+		});
+		render(html`${Page()}`, document.createElement("div"));
+		const late = Page();
+		persist("since");
+		render(late, document.createElement("div"));
+		vi.advanceTimersByTime(5);
+		expect(put.mock.calls).toEqual([["since"]]);
+	});
+
+	it("cancelled before the mount, does not call", () => {
+		const fn = vi.fn();
+		const Page = component(() => {
+			const save = debounce(fn, 5);
+			save();
+			save.cancel();
+			return html`<p>x</p>`;
+		});
+		render(Page(), document.createElement("div"));
+		vi.advanceTimersByTime(5);
+		expect(fn).not.toHaveBeenCalled();
+	});
+
 	it("calls once, with the last arguments, after a silence", () => {
 		const find = vi.fn();
 		const search = debounce(find, 100);
@@ -313,6 +364,36 @@ describe("aurora > timers > on the server", () => {
 		});
 		Page();
 		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("start nothing when a setup calls a debounce made outside it", async () => {
+		const put = vi.fn();
+		const draft = signal("a");
+		const persist = debounce(put, 1);
+		const Editor = component((props: { fails: boolean }) => {
+			persist("setup");
+			effect(() => persist(draft()));
+			persist.flush();
+			if (props.fails) throw new Error("no");
+			return html`<p>${draft}</p>`;
+		});
+		for (const fails of [false, true]) {
+			const page = auroraRoute({ render: async () => Editor({ fails }) });
+			const response: AuroraResponse = {
+				status: () => response,
+				header: () => response,
+				send: () => {},
+			};
+			await page({ request: {}, response }).catch(() => {});
+			if (!fails) renderToString(Editor({ fails }));
+		}
+		expect(vi.getTimerCount()).toBe(0);
+		vi.advanceTimersByTime(10);
+		expect(put).not.toHaveBeenCalled();
+		// Outside a render it still works: a server may use one of its own.
+		persist("later");
+		vi.advanceTimersByTime(1);
+		expect(put.mock.calls).toEqual([["later"]]);
 	});
 
 	it("start again after a render that threw", () => {
