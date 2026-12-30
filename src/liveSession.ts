@@ -17,7 +17,8 @@
 
 import { collectBuilt } from "./component.js";
 import { withIdScope } from "./id.js";
-import { effect, endAll, isSignal } from "./reactive.js";
+import { effect, endAll, isSignal, setOwner } from "./reactive.js";
+import { neverMounted, onServer } from "./serverRender.js";
 import { renderRetaining } from "./ssr.js";
 import { prepareTemplate } from "./templateScanner.js";
 import type { TemplateResult } from "./types.js";
@@ -112,7 +113,7 @@ export function mountLiveSession(
 
 	// One fine-grained effect per reactive slot. The priming run only
 	// subscribes; later runs (a signal changed) record the slot's new value.
-	const stops = view.values.map((value, slot) => {
+	const watch = (value: unknown, slot: number): (() => void) => {
 		if (!isSignal(value) && typeof value !== "function") return () => {};
 		// A listener is a function too, and the view is the template the client
 		// hydrates, so it carries them. Calling one here ran a click handler at
@@ -123,7 +124,7 @@ export function mountLiveSession(
 		const directive = prepareTemplate(view.strings).directives[slot]?.name;
 		if (directive === "ref" || directive?.startsWith("@")) return () => {};
 		return effect(() => {
-			const read: unknown = Reflect.apply(value, undefined, []);
+			const read: unknown = onServer(() => Reflect.apply(value, undefined, []));
 			const next = String(read);
 			if (priming) {
 				delivered.set(slot, next);
@@ -139,7 +140,16 @@ export function mountLiveSession(
 			pending.set(slot, next);
 			scheduleFlush();
 		});
-	});
+	};
+	const stops: Array<() => void> = [];
+	const outer = setOwner(neverMounted());
+	try {
+		view.values.forEach((value, slot) => {
+			stops.push(watch(value, slot));
+		});
+	} finally {
+		setOwner(outer);
+	}
 	priming = false;
 
 	return {

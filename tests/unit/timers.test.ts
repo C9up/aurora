@@ -11,11 +11,15 @@ import {
 	effect,
 	html,
 	interval,
+	mountLiveSession,
+	on,
+	onCleanup,
 	render,
 	renderToString,
 	signal,
 	timeout,
 } from "../../src/index.js";
+import { observerCount } from "../../src/reactive.js";
 import type { AuroraResponse } from "../../src/route.js";
 
 let host: HTMLElement;
@@ -394,6 +398,71 @@ describe("aurora > timers > on the server", () => {
 		persist("later");
 		vi.advanceTimersByTime(1);
 		expect(put.mock.calls).toEqual([["later"]]);
+	});
+
+	it("start nothing in the slots of a live session, first or later", () => {
+		const fn = vi.fn();
+		const shared = debounce(fn, 1);
+		const step = signal(0);
+		const heard = vi.spyOn(window, "addEventListener");
+		const Page = component(
+			() =>
+				html`<p>${() => {
+					timeout(fn, 1);
+					interval(fn, 1);
+					shared();
+					on("window", "resize", fn);
+					// An effect of the slot runs again by itself, outside it.
+					effect(() => {
+						step();
+						timeout(fn, 1);
+						shared();
+					});
+					return step();
+				}}</p>`,
+		);
+		const session = mountLiveSession(() => ({
+			view: Page(),
+			handlers: { next: () => step(step() + 1) },
+		}));
+		session.renderToString();
+		session.dispatch("next");
+		expect(session.drainPatches()).toEqual([{ slot: 0, value: "1" }]);
+		session.renderToString();
+		step(5);
+		expect(vi.getTimerCount()).toBe(0);
+		expect(heard).not.toHaveBeenCalled();
+		session.dispose();
+		// A handler of the session is the server's own code: there they work.
+		timeout(fn, 1);
+		expect(vi.getTimerCount()).toBe(1);
+	});
+
+	it("start again after a live session that could not be mounted", () => {
+		const view = html`<p>${() => {
+			throw new Error("no");
+		}}</p>`;
+		expect(() => mountLiveSession(() => ({ view }))).toThrow("no");
+		timeout(() => {}, 1);
+		expect(vi.getTimerCount()).toBe(1);
+	});
+
+	it("end the effects a slot made with the page, and start nothing after", () => {
+		const step = signal(0);
+		const ended = vi.fn();
+		const page = html`<p>${() => {
+			onCleanup(ended);
+			effect(() => {
+				step();
+				timeout(() => {}, 1);
+			});
+			return "x";
+		}}</p>`;
+		expect(renderToString(page)).toContain("x");
+		expect(ended).toHaveBeenCalledTimes(1);
+		expect(observerCount(step)).toBe(0);
+		step(1);
+		expect(vi.getTimerCount()).toBe(0);
 	});
 
 	it("start again after a render that threw", () => {

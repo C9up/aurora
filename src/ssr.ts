@@ -14,8 +14,8 @@ import {
 	readComponentLifecycle,
 	runInTemplateContext,
 } from "./component.js";
-import { endAll, isSignal, readValue } from "./reactive.js";
-import { serverRender } from "./serverRender.js";
+import { endAll, isSignal, readValue, setOwner } from "./reactive.js";
+import { neverMounted, onServer } from "./serverRender.js";
 import {
 	attributeSpelling,
 	type RenderPlan,
@@ -77,12 +77,9 @@ export function renderToString(result: TemplateResult): string {
 	// each holding that request's whole tree. `onUnmount` is not run: nothing
 	// was mounted.
 	const owned = new Set<() => void>();
-	const nested = serverRender.active;
-	serverRender.active = true;
 	try {
 		return renderRetaining(result, owned);
 	} finally {
-		serverRender.active = nested;
 		endAll(owned);
 	}
 }
@@ -110,9 +107,9 @@ let retained: Set<() => void> | undefined;
 
 /**
  * @internal Stringify `result`, adding the disposers of every component it
- * renders to `owned` instead of running them. For a caller whose components
- * outlive the string — a live session keeps patching from them, and ends them
- * when it is disposed.
+ * renders, and of what its slots create, to `owned` instead of running them.
+ * For a caller whose components outlive the string — a live session keeps
+ * patching from them, and ends them when it is disposed.
  */
 export function renderRetaining(
 	result: TemplateResult,
@@ -120,10 +117,16 @@ export function renderRetaining(
 ): string {
 	const saved = retained;
 	retained = owned;
+	const slots = neverMounted();
+	const outer = setOwner(slots);
 	try {
-		return collectBuilt(owned, () => stringifyTemplateResult(result));
+		return onServer(() =>
+			collectBuilt(owned, () => stringifyTemplateResult(result)),
+		);
 	} finally {
+		setOwner(outer);
 		retained = saved;
+		for (const end of slots.owned ?? []) owned.add(end);
 	}
 }
 
