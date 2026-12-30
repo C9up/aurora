@@ -434,6 +434,14 @@ saveFile('clients.csv', csv, 'text/csv') // what the page already has
 - `download` saves under the server's name, else `filename`, else the end of the
   URL. A refusal rejects, and the page stays where it is.
 - `upload`, `blob` and `download` are on every `HttpClient`, `http` included.
+- To follow a body that is no form (a `Blob`, bytes), or to feed a component that
+  takes a callback, give any request `onUploadProgress`:
+  `api.put('/photo', file, { onUploadProgress: (fraction) => { … } })`. It goes
+  from 0 to 1, and is never called where it cannot be measured: outside a
+  browser, with `credentials: 'omit'`, for a `ReadableStream`. nebula's
+  `FileDropzone` takes it as it is:
+  `upload: (file, { signal, onProgress }) =>
+  api.upload('/documents', { file }, { signal, onUploadProgress: onProgress })`.
 
 ## Dev live-reload (HMR)
 

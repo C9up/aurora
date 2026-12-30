@@ -1,10 +1,10 @@
 /// <reference lib="dom" preserve="true" />
 /**
- * How `HttpClient.upload()` sends a form.
+ * How `HttpClient` measures what it sends: `upload()`, and `onUploadProgress`.
  *
  * Through `XMLHttpRequest`, because `fetch` does not say how much of a body has
  * been sent. Where there is none, or for `credentials: "omit"`, which it cannot
- * express, through `fetch`: the form goes out all the same, unmeasured.
+ * express, through `fetch`: the body goes out all the same, unmeasured.
  */
 
 import { E_AURORA_UPLOAD_FIELD } from "./errors.js";
@@ -21,14 +21,25 @@ export type UploadValue = UploadScalar | FileList | readonly UploadScalar[];
  */
 export type UploadFields = Readonly<Record<string, UploadValue>>;
 
-export interface FormRequest {
+interface MeasuredRequest {
 	readonly url: string;
 	readonly method: string;
 	readonly headers: Readonly<Record<string, string>>;
 	readonly credentials: RequestCredentials | undefined;
+}
+
+export interface FormRequest extends MeasuredRequest {
 	readonly timeout: number | undefined;
 	readonly signal: AbortSignal | undefined;
 	readonly fields: UploadFields | FormData;
+	readonly onProgress: ((fraction: number) => void) | undefined;
+}
+
+/** Can a request with these credentials be measured here? */
+export function isMeasurable(
+	credentials: RequestCredentials | undefined,
+): boolean {
+	return typeof XMLHttpRequest !== "undefined" && credentials !== "omit";
 }
 
 /**
@@ -61,16 +72,23 @@ export async function sendForm<T>(
 				? request.fields
 				: toFormData(request.fields);
 		giveUp.signal.throwIfAborted();
-		const response =
-			typeof XMLHttpRequest === "undefined" || request.credentials === "omit"
-				? await fetch(request.url, {
-						method: request.method,
-						headers: request.headers,
-						credentials: request.credentials,
-						body: form,
-						signal: giveUp.signal,
-					})
-				: await sendMeasured(request, form, progress, giveUp.signal);
+		const response = isMeasurable(request.credentials)
+			? await sendMeasured(
+					request,
+					form,
+					(fraction) => {
+						progress(fraction);
+						request.onProgress?.(fraction);
+					},
+					giveUp.signal,
+				)
+			: await fetch(request.url, {
+					method: request.method,
+					headers: request.headers,
+					credentials: request.credentials,
+					body: form,
+					signal: giveUp.signal,
+				});
 		progress(1);
 		return await read(response);
 	} finally {
@@ -79,17 +97,28 @@ export async function sendForm<T>(
 	}
 }
 
-function sendMeasured(
-	request: FormRequest,
-	form: FormData,
-	progress: Signal<number>,
-	stop: AbortSignal,
+/**
+ * Send `body` as `fetch` would, and tell `report` how much of it went, from 0
+ * to 1: 1 once, at the end, however the browser counted.
+ */
+export function sendMeasured(
+	request: MeasuredRequest,
+	body: XMLHttpRequestBodyInit,
+	report: (fraction: number) => void,
+	stop?: AbortSignal,
 ): Promise<Response> {
 	return new Promise((resolve, reject) => {
+		stop?.throwIfAborted();
 		const xhr = new XMLHttpRequest();
 		const onStop = (): void => xhr.abort();
+		let reported = 0;
+		const reach = (fraction: number): void => {
+			if (fraction <= reported) return;
+			reported = fraction;
+			report(fraction);
+		};
 		xhr.upload.onprogress = ({ lengthComputable, loaded, total }) => {
-			if (lengthComputable && total > 0) progress(loaded / total);
+			if (lengthComputable && total > 0) reach(loaded / total);
 		};
 		xhr.onload = () => {
 			try {
@@ -97,19 +126,36 @@ function sendMeasured(
 			} catch (error) {
 				reject(error);
 			}
+			// After it: what `report` throws is not the request's failure.
+			reach(1);
 		};
 		// What `fetch` rejects with: no answer, and no more said about it.
 		xhr.onerror = () => reject(new TypeError("The upload could not be sent"));
-		xhr.onabort = () => reject(stop.reason);
-		xhr.onloadend = () => stop.removeEventListener("abort", onStop);
+		xhr.onabort = () => reject(stop?.reason);
+		xhr.onloadend = () => stop?.removeEventListener("abort", onStop);
 		xhr.open(request.method, request.url);
+		// Bytes, and not text: the answer may be a file.
+		xhr.responseType = "arraybuffer";
 		xhr.withCredentials = request.credentials === "include";
 		for (const [name, value] of Object.entries(request.headers)) {
 			xhr.setRequestHeader(name, value);
 		}
-		stop.addEventListener("abort", onStop);
-		xhr.send(form);
+		stop?.addEventListener("abort", onStop);
+		xhr.send(inBlob(body));
 	});
+}
+
+/**
+ * Bytes and text, as a `Blob`. Chromium says nothing of a body held in memory
+ * until all of it went: the bar would jump from 0 to 1.
+ */
+function inBlob(body: XMLHttpRequestBodyInit): XMLHttpRequestBodyInit {
+	if (typeof body === "string") {
+		return new Blob([body], { type: "text/plain;charset=UTF-8" });
+	}
+	return body instanceof ArrayBuffer || ArrayBuffer.isView(body)
+		? new Blob([body])
+		: body;
 }
 
 /** The answer as `fetch` would have given it, so that one code reads both. */
@@ -120,7 +166,8 @@ function toResponse(xhr: XMLHttpRequest, url: string): Response {
 		if (colon > 0) headers.append(line.slice(0, colon), line.slice(colon + 1));
 	}
 	const empty = xhr.status === 204 || xhr.status === 205 || xhr.status === 304;
-	const response = new Response(empty ? null : xhr.responseText, {
+	const body: ArrayBuffer = xhr.response;
+	const response = new Response(empty ? null : body, {
 		status: xhr.status,
 		statusText: xhr.statusText,
 		headers,

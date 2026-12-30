@@ -29,7 +29,13 @@ import {
 	isCrossOriginRequest,
 	isSameBaseOrigin,
 } from "./requestOrigin.js";
-import { type FormRequest, sendForm, type UploadFields } from "./upload.js";
+import {
+	type FormRequest,
+	isMeasurable,
+	sendForm,
+	sendMeasured,
+	type UploadFields,
+} from "./upload.js";
 import { type XsrfOptions, xsrfHeaderFor } from "./xsrf.js";
 
 export interface HttpClientOptions extends XsrfOptions {
@@ -95,6 +101,17 @@ export interface HttpRequestOptions<T = unknown> {
 	 * request is refused. For a sign-in form, whose 401 is about the password.
 	 */
 	onUnauthorized?: false;
+	/**
+	 * Told how much of the body was sent, from 0 to 1, as it goes; 1 comes once,
+	 * last. The request then leaves through `XMLHttpRequest`, since `fetch` does
+	 * not say it, and otherwise behaves the same. To another origin, the browser
+	 * always asks first (a CORS preflight).
+	 *
+	 * Ignored, and never called, where nothing can be measured: outside a
+	 * browser, with `credentials: "omit"`, for a `ReadableStream`, and without a
+	 * body.
+	 */
+	onUploadProgress?: (fraction: number) => void;
 }
 
 export interface HttpUploadOptions<T = unknown> extends HttpRequestOptions<T> {
@@ -202,6 +219,10 @@ function isBodyInit(body: unknown): body is BodyInit {
 	) {
 		return true;
 	}
+	return isStream(body);
+}
+
+function isStream(body: unknown): body is ReadableStream {
 	return (
 		typeof ReadableStream !== "undefined" && body instanceof ReadableStream
 	);
@@ -393,6 +414,7 @@ export class HttpClient {
 				method: options.method ?? "POST",
 				fields,
 				signal: options.signal,
+				onProgress: options.onUploadProgress,
 			};
 			return this.#tracked(request, options, () =>
 				sendForm(form, progress, giveUp, (response) =>
@@ -646,7 +668,7 @@ export class HttpClient {
 		method: string,
 		{ url, headers, credentials, timeout }: PreparedRequest,
 		body: unknown,
-		options: { readonly signal?: AbortSignal },
+		options: Pick<HttpRequestOptions, "signal" | "onUploadProgress">,
 	): Promise<Response> {
 		let payload: BodyInit | undefined;
 		if (body !== undefined && body !== null) {
@@ -666,6 +688,18 @@ export class HttpClient {
 			timeout !== undefined ? AbortSignal.timeout(timeout) : undefined,
 		]);
 
+		const report = options.onUploadProgress;
+		if (
+			report !== undefined &&
+			payload !== undefined &&
+			isMeasurable(credentials) &&
+			!isStream(payload) &&
+			// `fetch` refuses a body there, where `XMLHttpRequest` drops it.
+			!/^(?:GET|HEAD)$/i.test(method)
+		) {
+			const request = { url, method, headers, credentials };
+			return sendMeasured(request, payload, report, signal);
+		}
 		return fetch(url, { method, headers, body: payload, signal, credentials });
 	}
 

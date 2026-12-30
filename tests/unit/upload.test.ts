@@ -17,7 +17,8 @@ class FakeXhr {
 	withCredentials = false;
 	status = 0;
 	statusText = "";
-	responseText = "";
+	responseType = "";
+	response = new ArrayBuffer(0);
 	responseURL = "";
 	headers: Record<string, string> = {};
 	method = "";
@@ -43,7 +44,8 @@ class FakeXhr {
 	}
 	answer(status: number, data?: unknown) {
 		this.status = status;
-		this.responseText = data === undefined ? "" : JSON.stringify(data);
+		const text = data === undefined ? "" : JSON.stringify(data);
+		this.response = new Uint8Array(new TextEncoder().encode(text)).buffer;
 		this.onload?.();
 		this.onloadend?.();
 	}
@@ -233,5 +235,115 @@ describe("aurora > http > upload", () => {
 		(await sentXhr()).answer(200, { id: 1 });
 		await run;
 		expect(send.data()).toEqual({ id: 1 });
+	});
+});
+
+describe("aurora > http > onUploadProgress", () => {
+	const file = new File(["x"], "a.txt");
+	const fetched = vi.fn(async (_url: string, _init: RequestInit) =>
+		Response.json({ by: "fetch" }),
+	);
+	const report = (xhr: FakeXhr, loaded: number) =>
+		xhr.upload.onprogress?.({ lengthComputable: true, loaded, total: 4 });
+
+	beforeEach(() => {
+		FakeXhr.sent = [];
+		fetched.mockClear();
+		vi.stubGlobal("XMLHttpRequest", FakeXhr);
+		vi.stubGlobal("fetch", fetched);
+	});
+	afterEach(() => vi.unstubAllGlobals());
+
+	it("says how much went, and 1 once and last", async () => {
+		const client = new HttpClient({ baseURL: "/api", token: "t1" });
+		for (const last of [3, 4]) {
+			FakeXhr.sent = [];
+			const seen: number[] = [];
+			const sending = client.put<{ id: number }>("/photo", file, {
+				onUploadProgress: (fraction) => seen.push(fraction),
+			});
+			const xhr = await sentXhr();
+			expect([xhr.method, xhr.url]).toEqual(["PUT", "/api/photo"]);
+			expect(xhr.body).toBe(file);
+			expect(xhr.headers.authorization).toBe("Bearer t1");
+			report(xhr, 1);
+			report(xhr, last);
+			xhr.answer(200, { id: 7 });
+			await expect(sending).resolves.toEqual({ id: 7 });
+			expect(seen).toEqual(last === 4 ? [0.25, 1] : [0.25, 0.75, 1]);
+		}
+		expect(fetched).not.toHaveBeenCalled();
+	});
+
+	it("rejects a refusal, a lost connection and an abort as fetch does", async () => {
+		const client = new HttpClient();
+		const onUploadProgress = () => {};
+		const caught = (promise: Promise<unknown>) =>
+			promise.catch((error: unknown) => error);
+
+		const refused = caught(client.post("/d", file, { onUploadProgress }));
+		(await sentXhr()).answer(422, { errors: [{ field: "file" }] });
+		const error = await refused;
+		if (!isHttpError(error)) throw new Error("not an http error");
+		expect(error.data).toEqual({ errors: [{ field: "file" }] });
+
+		FakeXhr.sent = [];
+		const lost = caught(client.post("/d", file, { onUploadProgress }));
+		(await sentXhr()).onerror?.();
+		expect(await lost).toBeInstanceOf(TypeError);
+
+		const signal = AbortSignal.abort();
+		FakeXhr.sent = [];
+		const early = caught(client.post("/d", file, { onUploadProgress, signal }));
+		expect(isAbortError(await early)).toBe(true);
+		expect(FakeXhr.sent).toEqual([]);
+
+		const late = caught(
+			client.post("/d", file, { onUploadProgress, timeout: 10 }),
+		);
+		expect(await late).toMatchObject({ name: "TimeoutError" });
+	});
+
+	it("keeps fetch without it, and where nothing can be measured", async () => {
+		const seen = vi.fn();
+		const client = new HttpClient();
+		const measured = { onUploadProgress: seen };
+		await client.post("/d", file);
+		await client.get("/d", measured);
+		await client.post("/d", undefined, measured);
+		await client.post("/d", new ReadableStream(), measured);
+		await client.post("/d", file, { ...measured, credentials: "omit" });
+		vi.stubGlobal("XMLHttpRequest", undefined);
+		await client.post("/d", file, measured);
+		expect(fetched).toHaveBeenCalledTimes(6);
+		expect(FakeXhr.sent).toEqual([]);
+		expect(seen).not.toHaveBeenCalled();
+	});
+
+	it("is told by upload() too, beside its signal", async () => {
+		const seen: number[] = [];
+		const sending = new HttpClient().upload(
+			"/d",
+			{ file },
+			{ onUploadProgress: (fraction) => seen.push(fraction) },
+		);
+		const xhr = await sentXhr();
+		report(xhr, 2);
+		expect(sending.progress()).toBe(0.5);
+		xhr.answer(204);
+		await sending;
+		expect(seen).toEqual([0.5, 1]);
+	});
+
+	it("an error it throws does not lose the request", async () => {
+		const sending = new HttpClient().post("/d", file, {
+			onUploadProgress: () => {
+				throw new Error("no");
+			},
+		});
+		const xhr = await sentXhr();
+		// The browser reports what an event handler throws, and goes on.
+		expect(() => xhr.answer(200, { id: 7 })).toThrow("no");
+		await expect(sending).resolves.toEqual({ id: 7 });
 	});
 });
