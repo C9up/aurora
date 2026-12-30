@@ -2,9 +2,8 @@
  * Stable element ids, shared by the server pass and the client pass.
  *
  * ARIA wiring needs them — a trigger's `aria-controls` has to name the id its
- * content actually carries — and so does element lookup: aurora templates have
- * no `ref` directive, so a component that must measure, focus or anchor a node
- * finds it by id inside `onMount`.
+ * content actually carries. To measure, focus or anchor a node a component
+ * rendered, bind it with `ref` (see ref.ts) rather than look it up by id.
  *
  * The counter is monotonic, so the sequence depends only on the order
  * components are constructed in. That order is identical on the server and in

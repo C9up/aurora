@@ -116,9 +116,9 @@ export function mountLiveSession(
 		// mount, before anyone clicked — and one that reads and writes the same
 		// signal subscribed this effect inside its own write and recursed until
 		// the stack gave out. The string renderer drops these slots; so does this.
-		if (prepareTemplate(view.strings).directives[slot]?.name.startsWith("@")) {
-			return () => {};
-		}
+		// A `ref` waits for an element, and there is none here.
+		const directive = prepareTemplate(view.strings).directives[slot]?.name;
+		if (directive === "ref" || directive?.startsWith("@")) return () => {};
 		return effect(() => {
 			const read: unknown = Reflect.apply(value, undefined, []);
 			const next = String(read);

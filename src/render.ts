@@ -17,6 +17,7 @@ import { getTemplate, stampOf } from "./compile.js";
 import { bindTemplateContext, readComponentLifecycle } from "./component.js";
 import { type EachList, readEach, readEachItems } from "./each.js";
 import { E_AURORA_DUPLICATE_KEY } from "./errors.js";
+import { eventBinding, gate } from "./eventModifiers.js";
 import { bindGesture, isGestureName, withLocation } from "./gestures.js";
 import {
 	firstWindow,
@@ -44,6 +45,7 @@ import {
 	signal,
 	untrack,
 } from "./reactive.js";
+import { bindRef } from "./ref.js";
 import { probe } from "./rerenders.js";
 import { assertNotMarkup, assertPropertyValue } from "./templateScanner.js";
 import {
@@ -76,6 +78,8 @@ export type { Disposer };
 export interface MountQueue {
 	/** Made for the first hook: most of what is built has none. */
 	hooks: Array<EffectCallback> | undefined;
+	/** What fills the refs bound in it, before any hook runs. */
+	refs: Array<() => void> | undefined;
 	flushed: boolean;
 }
 
@@ -85,6 +89,50 @@ export function addHook(queue: MountQueue, hook: EffectCallback): void {
 	else queue.hooks.push(hook);
 }
 
+/** Have `attach` run before the hooks of `queue`. */
+function addRef(queue: MountQueue, attach: () => void): void {
+	if (queue.refs === undefined) queue.refs = [attach];
+	else queue.refs.push(attach);
+}
+
+/**
+ * @internal `inner` will be flushed by a hook of `outer`: have its refs filled
+ * with those of `outer`, so an `onMount` finds the elements of every slot in its
+ * template. `inner` keeps them too, for when the refs of `outer` are filled
+ * already; each fills once.
+ */
+export function deferRefs(inner: MountQueue, outer: MountQueue): void {
+	if (inner.refs === undefined) return;
+	for (const attach of inner.refs) addRef(outer, attach);
+}
+
+/**
+ * @internal Fill the refs waiting in `queue`, now that their elements are in the
+ * document. In one update: an effect that reads two of them runs once.
+ *
+ * As with the hooks, one that fails must not stop the others from mounting.
+ */
+export function attachRefs(queue: MountQueue): void {
+	const { refs } = queue;
+	if (refs === undefined) return;
+	queue.refs = undefined;
+	try {
+		untrack(() =>
+			batch(() => {
+				for (const attach of refs) {
+					try {
+						attach();
+					} catch (error) {
+						console.error("[aurora] a ref function threw", error);
+					}
+				}
+			}),
+		);
+	} catch (error) {
+		console.error("[aurora] an effect threw when a ref was filled", error);
+	}
+}
+
 /**
  * @internal The content `queue` was filled for is in the document: run its
  * hooks. Marked flushed first, so a slot nested in that content that swaps
@@ -92,6 +140,7 @@ export function addHook(queue: MountQueue, hook: EffectCallback): void {
  */
 export function flushHooks(queue: MountQueue, cleanups: Disposer[]): void {
 	queue.flushed = true;
+	attachRefs(queue);
 	const { hooks } = queue;
 	if (hooks === undefined) return;
 	queue.hooks = undefined;
@@ -136,7 +185,11 @@ export function render(
 	container: Element | DocumentFragment,
 ): Disposer {
 	const cleanups: Disposer[] = [];
-	const queue: MountQueue = { hooks: undefined, flushed: false };
+	const queue: MountQueue = {
+		hooks: undefined,
+		refs: undefined,
+		flushed: false,
+	};
 
 	// Untracked, hooks included: a root is its own even when an effect renders
 	// it. An overlay renders its content into a portal from the effect that
@@ -160,8 +213,10 @@ export function render(
 		// `onMount` hooks fire after the fragment is live in the document so
 		// callbacks that measure / focus / observe see a real DOM. A returned
 		// cleanup function joins the unmount queue.
+		attachRefs(queue);
 		if (queue.hooks !== undefined) runMountHooks(queue.hooks, cleanups);
 		queue.hooks = undefined;
+		queue.refs = undefined;
 		// From here on the root never flushes again, so a slot that mounts
 		// something later has to run its own hooks.
 		queue.flushed = true;
@@ -329,7 +384,7 @@ function buildTemplate(
 			multiGroups ??= new Map();
 			collectMultiAttr(slot, node, result.values[i], multiGroups);
 		} else {
-			applyElementSlot(slot, node, result.values[i], cleanups);
+			applyElementSlot(slot, node, result.values[i], cleanups, queue);
 		}
 	}
 
@@ -347,9 +402,11 @@ function applyElementSlot(
 	node: Element,
 	value: unknown,
 	cleanups: Disposer[],
+	queue: MountQueue,
 ): void {
 	switch (slot.kind) {
 		case "attr":
+			if (bindsRef(slot, node, value, cleanups, queue)) return;
 			applyAttrSlot(slot, node, value, cleanups);
 			return;
 		case "boolean-attr":
@@ -554,7 +611,11 @@ function show(slot: ShownSlot, value: unknown): void {
 	// content run its components' `onMount` at once, before any of it was in
 	// the document — `querySelector` found nothing, a measurement read 0.
 	// Deferred to this queue instead, they run after the insertion.
-	const own: MountQueue = { hooks: undefined, flushed: false };
+	const own: MountQueue = {
+		hooks: undefined,
+		refs: undefined,
+		flushed: false,
+	};
 	const cleanups: Disposer[] = [];
 	slot.cleanups = cleanups;
 	const { nodes, owned } = renderValueIntoNodes(value, cleanups, own);
@@ -578,6 +639,7 @@ function show(slot: ShownSlot, value: unknown): void {
 	// it has to know the flush already happened — left `false`, its hooks were
 	// pushed onto a list nobody would drain again, and a component it built
 	// never ran its `onMount`.
+	deferRefs(own, queue);
 	addHook(queue, () => {
 		slot.cleanups ??= [];
 		flushHooks(own, slot.cleanups);
@@ -871,6 +933,7 @@ export function bindEach(
 			cleanups: [],
 			owned: undefined,
 			hooks: undefined,
+			refs: undefined,
 			flushed: false,
 			start: unbuilt,
 			lone: false,
@@ -923,6 +986,7 @@ export function bindEach(
 				cleanups: row.cleanups,
 				owned: undefined,
 				hooks: undefined,
+				refs: undefined,
 				flushed: true,
 				start,
 				lone: row.lone && head !== undefined,
@@ -1052,11 +1116,16 @@ export function bindEach(
 
 		if (built.length === 0) return;
 		const flushRows = (): void => {
+			// Every row's refs first: a row's `onMount` may look at another's.
+			for (const row of built) attachRefs(row);
 			for (const row of built) flushHooks(row, row.cleanups);
 		};
 		// Still building the initial tree: the root's flush runs them.
 		if (queue.flushed) flushRows();
-		else addHook(queue, flushRows);
+		else {
+			for (const row of built) deferRefs(row, queue);
+			addHook(queue, flushRows);
+		}
 	}
 
 	/**
@@ -1756,6 +1825,23 @@ export function bindsMotion(
 	return false;
 }
 
+/**
+ * `ref=${…}` is a binding too: it hands the element over once `queue` is
+ * flushed (see ref.ts). Nothing of it goes in the markup.
+ */
+export function bindsRef(
+	slot: AttrSlot,
+	el: Element,
+	value: unknown,
+	cleanups: Disposer[],
+	queue: MountQueue,
+): boolean {
+	if (slot.name !== "ref" || slot.staticParts !== undefined) return false;
+	const attach = bindRef(el, value, cleanups);
+	if (attach !== undefined) addRef(queue, attach);
+	return true;
+}
+
 function applyAttrSlot(
 	slot: AttrSlot,
 	el: Element,
@@ -1904,9 +1990,12 @@ function listen(
 	listener: CallableFunction | undefined,
 	cleanups: Disposer[],
 ): void {
-	const click = name === "click";
-	el.addEventListener(name, (event) => {
+	const { type, modifiers } = eventBinding(name);
+	const passes = modifiers && gate(modifiers);
+	const click = type === "click";
+	el.addEventListener(type, (event) => {
 		if (listener === undefined) return;
+		if (passes !== undefined && !passes(event)) return;
 		// Where the click is in the element, as orbit's handlers read it.
 		if (click) withLocation(event, el);
 		Reflect.apply(listener, event.currentTarget, [event]);

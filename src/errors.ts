@@ -320,6 +320,18 @@ export const E_AURORA_BROWSER_PACKAGE_CLASH = /* @__PURE__ */ createError<
 	"E_AURORA_BROWSER_PACKAGE_CLASH",
 );
 
+/** `download()` and `saveFile()` hand a file to a browser, and there is none. */
+export const E_AURORA_NO_BROWSER = /* @__PURE__ */ createError<[string]>(
+	"[aurora] %s saves a file in the browser: it cannot run on the server",
+	"E_AURORA_NO_BROWSER",
+);
+
+/** `upload()` was given a field a form cannot carry. */
+export const E_AURORA_UPLOAD_FIELD = /* @__PURE__ */ createError<[string]>(
+	'[aurora] upload: the field "%s" is neither a file, a text, a number, a boolean nor a list of those',
+	"E_AURORA_UPLOAD_FIELD",
+);
+
 /**
  * An `HttpClient` request came back with a non-2xx status. Carries the
  * `Response` and its parsed body; `status` is the response's.

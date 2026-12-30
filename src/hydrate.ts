@@ -23,6 +23,7 @@
 import { getTemplate } from "./compile.js";
 import { bindTemplateContext, readComponentLifecycle } from "./component.js";
 import { type EachList, readEach } from "./each.js";
+import { eventBinding, gate } from "./eventModifiers.js";
 import { bindGesture, isGestureName, withLocation } from "./gestures.js";
 import { beginHydration, endHydration } from "./hydrationSignal.js";
 import { withIdScope } from "./id.js";
@@ -42,11 +43,14 @@ import {
 } from "./reactive.js";
 import {
 	addHook,
+	attachRefs,
 	bindAttribute,
 	bindEach,
 	bindElementEffect,
 	bindsMotion,
+	bindsRef,
 	type Disposer,
+	deferRefs,
 	type EachRow,
 	eachNodes,
 	flushHooks,
@@ -240,7 +244,11 @@ function hydrateReactiveStructured(
 			// replaces. Left on the root's list, a surface hydrated here kept
 			// its subscription until the whole page unmounted — and the swap
 			// that removed its nodes never told it so.
-			const own: MountQueue = { hooks: undefined, flushed: queue.flushed };
+			const own: MountQueue = {
+				hooks: undefined,
+				refs: undefined,
+				flushed: queue.flushed,
+			};
 			const list = readEach(next);
 			if (list !== undefined) {
 				// A keyed list the accessor returned: adopt the server's rows in this
@@ -276,6 +284,7 @@ function hydrateReactiveStructured(
 			// returns nothing, because the real teardowns go to this slot.
 			// It marks the slot's queue flushed too, for a slot nested in it that
 			// swaps later (see render.ts).
+			deferRefs(own, queue);
 			addHook(queue, () => flushHooks(own, localCleanups));
 			return;
 		}
@@ -313,7 +322,11 @@ function hydrateReactiveStructured(
 		// nodes until the insertion below, and a slot nested in it that saw
 		// `flushed = true` ran its `onMount` before anything reached the
 		// document (see `set()` in render.ts).
-		const own: MountQueue = { hooks: undefined, flushed: false };
+		const own: MountQueue = {
+			hooks: undefined,
+			refs: undefined,
+			flushed: false,
+		};
 		const fresh = renderValueToNodes(
 			next,
 			localCleanups,
@@ -328,6 +341,7 @@ function hydrateReactiveStructured(
 		} else {
 			// Still building the initial tree — the root's flush is coming, and
 			// it marks this queue flushed for the slots nested in it.
+			deferRefs(own, queue);
 			addHook(queue, () => flushHooks(own, localCleanups));
 		}
 	};
@@ -569,7 +583,11 @@ function adoptEachRows(
 		};
 		// Its own owner: the list adopts inside its effect, which would end the
 		// row's effects at the next change of the array (see `ownedBy`).
-		const own: MountQueue = { hooks: undefined, flushed: queue.flushed };
+		const own: MountQueue = {
+			hooks: undefined,
+			refs: undefined,
+			flushed: queue.flushed,
+		};
 		const { count, merged, from, edges } = ownedBy(row.cleanups, () => {
 			const value = list.run(() => list.render(row.item, row.index));
 			const count = liveNodeCount(value);
@@ -585,6 +603,7 @@ function adoptEachRows(
 			}
 			return { count, merged, from: offset, edges };
 		});
+		deferRefs(own, queue);
 		addHook(queue, () => flushHooks(own, row.cleanups));
 		const start = unitStarts[from];
 		starts.push(
@@ -668,7 +687,11 @@ function hydrateRoot(
 	// Everything built after that point — a reactive slot swapping its content
 	// when data arrives — sees a queue nobody is going to drain for it, and
 	// runs its own hooks instead.
-	const queue: MountQueue = { hooks: undefined, flushed: false };
+	const queue: MountQueue = {
+		hooks: undefined,
+		refs: undefined,
+		flushed: false,
+	};
 	const markerCursor: MarkerCursor = {
 		pairs: collectMarkerPairs(container),
 		i: 0,
@@ -695,8 +718,10 @@ function hydrateRoot(
 		// page a slot replaced would hold that page in memory through their
 		// markers.
 		markerCursor.pairs = [];
+		attachRefs(queue);
 		if (queue.hooks !== undefined) runMountHooks(queue.hooks, cleanups);
 		queue.hooks = undefined;
+		queue.refs = undefined;
 		queue.flushed = true;
 	});
 	// The root is adopted: mount hooks have run and every effect is wired.
@@ -1022,6 +1047,7 @@ function hydrateSlot(
 	}
 	switch (slot.kind) {
 		case "attr":
+			if (bindsRef(slot, node, value, cleanups, queue)) return;
 			hydrateAttrSlot(slot, node, value, cleanups);
 			return;
 		case "boolean-attr":
@@ -1289,13 +1315,16 @@ function hydrateEventSlot(
 		);
 		return;
 	}
-	const click = slot.event === "click";
+	const { type, modifiers } = eventBinding(slot.event);
+	const passes = modifiers && gate(modifiers);
+	const click = type === "click";
 	// Called as the DOM calls a listener: `this` is the element it is bound to.
 	const handler = (event: Event): void => {
+		if (passes !== undefined && !passes(event)) return;
 		// Where the click is in the element, as orbit's handlers read it.
 		if (click) withLocation(event, el);
 		Reflect.apply(value, event.currentTarget, [event]);
 	};
-	el.addEventListener(slot.event, handler);
-	cleanups.push(() => el.removeEventListener(slot.event, handler));
+	el.addEventListener(type, handler);
+	cleanups.push(() => el.removeEventListener(type, handler));
 }

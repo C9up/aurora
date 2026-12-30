@@ -14,6 +14,7 @@ import {
 	runInTemplateContext,
 } from "./component.js";
 import { isSignal, readValue } from "./reactive.js";
+import { serverRender } from "./serverRender.js";
 import {
 	attributeSpelling,
 	type RenderPlan,
@@ -75,9 +76,12 @@ export function renderToString(result: TemplateResult): string {
 	// each holding that request's whole tree. `onUnmount` is not run: nothing
 	// was mounted.
 	const owned = new Set<() => void>();
+	const nested = serverRender.active;
+	serverRender.active = true;
 	try {
 		return renderRetaining(result, owned);
 	} finally {
+		serverRender.active = nested;
 		for (const dispose of owned) dispose();
 	}
 }

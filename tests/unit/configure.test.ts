@@ -25,6 +25,7 @@ function codemods() {
 	const written = new Map<string, string>();
 	return {
 		addProvider: vi.fn().mockResolvedValue(undefined),
+		registerCommand: vi.fn().mockResolvedValue(undefined),
 		registerMiddleware: vi.fn().mockResolvedValue(undefined),
 		makeUsingStub: vi.fn(async (stubsRoot: string, stubPath: string) => {
 			const { to, body } = renderStub(stubsRoot, stubPath);
@@ -40,6 +41,7 @@ describe("aurora > configure", () => {
 		const c = codemods();
 		await configure(c);
 		expect(c.addProvider).toHaveBeenCalledWith("@c9up/aurora/provider");
+		expect(c.registerCommand).toHaveBeenCalledWith("@c9up/aurora/commands");
 		expect([...c.written.keys()]).toEqual(["config/aurora.ts"]);
 	});
 

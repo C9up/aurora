@@ -105,6 +105,9 @@ class CommandRunner<TArgs extends unknown[], TData>
 				return;
 			}
 			if (id !== this.#runId) return; // superseded by a newer run — drop
+			// Not batched with `loading`: what the data renders is in the page when
+			// `onSuccess` runs, so a handler can focus or measure it. An effect that
+			// reads both signals sees `loading` still true with the new data once.
 			this.#data(result);
 			// onSuccess runs OUTSIDE the task's failure boundary: success is
 			// decided by the task, never by the callback. A throw here (e.g. a

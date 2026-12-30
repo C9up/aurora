@@ -303,6 +303,7 @@ export class AuroraManager {
 				// are deliberately absent: mapping them would hand the browser a
 				// specifier that resolves to a module it cannot load.
 				"@c9up/aurora/rpc": `${this.auroraAssetPath}/rpc.js`,
+				"@c9up/aurora/api": `${this.auroraAssetPath}/api.js`,
 				"@c9up/aurora/relay": `${this.auroraAssetPath}/relay.js`,
 				"@c9up/aurora/hydrate": `${this.auroraAssetPath}/hydrate.js`,
 				"@c9up/aurora/ssr": `${this.auroraAssetPath}/ssr.js`,

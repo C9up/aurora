@@ -127,6 +127,24 @@ describe("aurora > renderPage", () => {
 		expect(out).toContain("setRouteManifest(data.routes ?? {})");
 	});
 
+	it("tells the browser about development, and says nothing in production", async () => {
+		const bodyIn = async (env: string) => {
+			vi.stubEnv("REAM_DEV", "");
+			vi.stubEnv("NODE_ENV", env);
+			try {
+				const { ctx, getBody } = makeCtx();
+				await renderPage(ctx, new Pages({ root: FIXTURES }), "Hello", {
+					name: "World",
+				});
+				return getBody();
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		};
+		expect(await bodyIn("development")).toContain("__AURORA_DEV__ = true");
+		expect(await bodyIn("production")).not.toContain("__AURORA_DEV__");
+	});
+
 	it("AuroraManager.render points the importmap + page URL at the configured assetsPrefix", async () => {
 		const manager = new AuroraManager({
 			pages: { root: FIXTURES },
@@ -159,6 +177,7 @@ describe("aurora > renderPage", () => {
 		);
 		// …and the RPC subpath itself is importmapped (no app-side entry needed).
 		expect(getBody()).toContain('"@c9up/aurora/rpc":"/__assets/aurora/rpc.js"');
+		expect(getBody()).toContain('"@c9up/aurora/api":"/__assets/aurora/api.js"');
 	});
 
 	it("importmaps every package aurora's browser runtime imports, @c9up/flare included", async () => {

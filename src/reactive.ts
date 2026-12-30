@@ -21,6 +21,7 @@
  * components made while it runs are disposed when it runs again or ends.
  */
 
+import { isDevelopmentPage } from "./developmentPage.js";
 import { E_AURORA_INTERNAL, E_AURORA_REACTIVE_CYCLE } from "./errors.js";
 import { probe } from "./rerenders.js";
 import type { EffectCallback } from "./types.js";
@@ -504,20 +505,65 @@ export function effect(fn: EffectCallback): () => void {
  * setup is running unmounts, or the effect running now runs again or is
  * disposed. Nothing at top level, where nothing ends.
  *
- * `onCleanup` is not that: it needs a running effect, and a component's setup
- * runs untracked, so a listener a helper removed through it was never removed.
+ * `onCleanup` for aurora's own helpers: an app may well call them where nothing
+ * ends, for as long as the page lasts, and is not to be warned about it.
  */
 export function onDispose(fn: () => void): void {
 	addOwned(fn);
 }
 
 /**
- * Register a cleanup callback against the currently-running effect.
- * No-op when called outside an effect — same contract as Solid's
- * `onCleanup`, more permissive than React's hook-only access.
+ * Run `fn` when what is being built now ends: the component whose setup or
+ * `onMount` is running unmounts, or the effect or memo running now runs again
+ * or is disposed. An error it throws is swallowed, so the other cleanups run.
+ *
+ * On the server a component ends with the response, and so does this: `fn`
+ * runs there too, for what its setup started.
+ *
+ * Returns a function that runs `fn` now instead, once. Called where nothing
+ * ends — an event handler, after an `await`, outside any component — `fn` only
+ * runs through it, and development says so.
  */
-export function onCleanup(fn: () => void): void {
-	if (observer !== undefined) addCleanup(observer, fn);
+export function onCleanup(fn: () => void): () => void {
+	let pending: (() => void) | undefined = fn;
+	const end = (): void => {
+		const due = pending;
+		pending = undefined;
+		due?.();
+	};
+	if (currentOwner === undefined) {
+		warnNothingEnds();
+	} else if (running !== undefined && currentOwner === running) {
+		addCleanup(running, end);
+	} else {
+		addOwned(() => {
+			try {
+				end();
+			} catch {
+				/* swallow — as in an effect, and on the server `document` is missing */
+			}
+		});
+	}
+	return end;
+}
+
+/** The calls to `onCleanup` already warned about, by their line in the stack. */
+const warnedCalls = new Set<string>();
+
+/**
+ * Only on a page served in development. Never on a server, where a page
+ * function that is no component has nothing to end either.
+ */
+function warnNothingEnds(): void {
+	if (!isDevelopmentPage()) return;
+	// The lines that name a place: this function, `onCleanup`, then its caller.
+	const places = new Error().stack?.split("\n").filter((l) => /:\d/.test(l));
+	const caller = places?.[2]?.trim() ?? "";
+	if (warnedCalls.has(caller)) return;
+	warnedCalls.add(caller);
+	console.warn(
+		`[aurora] onCleanup was called where nothing ends, so its function will not run by itself: call it in a component's setup, in onMount or in an effect, before any await. ${caller}`,
+	);
 }
 
 /** Most computations never have one, so the list is made for the first. */

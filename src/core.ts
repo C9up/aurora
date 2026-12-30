@@ -81,6 +81,7 @@ export {
 	signal,
 	untrack,
 } from "./reactive.js";
+export { type Ref, ref } from "./ref.js";
 export {
 	countRerenders,
 	type RerenderCounter,
@@ -88,5 +89,13 @@ export {
 	type RerenderKind,
 	type RerenderOptions,
 } from "./rerenders.js";
+export {
+	type LoadContext,
+	type Paused,
+	type Resource,
+	type ResourceOptions,
+	resource,
+} from "./resource.js";
+export { type Debounced, debounce, interval, timeout } from "./timers.js";
 export type { Disposer, TemplateResult } from "./types.js";
 export { errors };

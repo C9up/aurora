@@ -471,6 +471,11 @@ function pageDataScript(nonceAttr: string, data: unknown): string {
 	return `<script${nonceAttr} type="application/json" ${PAGE_DATA_ATTRIBUTE}>${escapeJsonForScript(data)}</script>`;
 }
 
+/** Tells the browser to give its development warnings. Nothing in production. */
+function developmentFlag(): string {
+	return runsInDevelopment() ? "globalThis.__AURORA_DEV__ = true\n" : "";
+}
+
 /**
  * The bootstrap that hydrates the page, then leaves it be. The root is found by
  * its id, which only the page data names; it is the first element with it, since
@@ -480,7 +485,7 @@ function hydrateBootstrap(nonceAttr: string, url: string): string {
 	return `<script${nonceAttr} type="module">
 import { hydrate, setRouteManifest } from '@c9up/aurora'
 import Page from ${JSON.stringify(url)}
-const data = JSON.parse(document.querySelector(${JSON.stringify(PAGE_DATA_SELECTOR)}).textContent)
+${developmentFlag()}const data = JSON.parse(document.querySelector(${JSON.stringify(PAGE_DATA_SELECTOR)}).textContent)
 setRouteManifest(data.routes ?? {})
 hydrate(document.getElementById(data.rootId), () => Page(data.props))
 </script>`;
@@ -511,7 +516,7 @@ ${pageDataScript(nonceAttr, data)}`;
 function visitBootstrap(nonceAttr: string): string {
 	return `<script${nonceAttr} type="module">
 import { bootVisits } from '@c9up/aurora/visits'
-bootVisits()
+${developmentFlag()}bootVisits()
 </script>`;
 }
 

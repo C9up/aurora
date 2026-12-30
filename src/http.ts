@@ -21,12 +21,15 @@
  * Workers, Bun, Deno). Part of the client barrel.
  */
 
-import { E_AURORA_HTTP_REQUEST_FAILED } from "./errors.js";
+import { E_AURORA_HTTP_REQUEST_FAILED, E_AURORA_NO_BROWSER } from "./errors.js";
+import { fileNameFrom, fileNameFromUrl, saveFile } from "./files.js";
+import type { ReadSignal } from "./reactive.js";
 import {
 	carriesOwnAuthority,
 	isCrossOriginRequest,
 	isSameBaseOrigin,
 } from "./requestOrigin.js";
+import { sendForm, type UploadFields } from "./upload.js";
 import { type XsrfOptions, xsrfHeaderFor } from "./xsrf.js";
 
 export interface HttpClientOptions extends XsrfOptions {
@@ -87,6 +90,70 @@ export interface HttpRequestOptions<T = unknown> {
 	 * body is returned as `T` (an UNCHECKED assertion of the response shape).
 	 */
 	parse?: (raw: unknown) => T;
+	/**
+	 * `false`: do not tell the `onUnauthorized` of `createApi()` when this
+	 * request is refused. For a sign-in form, whose 401 is about the password.
+	 */
+	onUnauthorized?: false;
+}
+
+export interface HttpUploadOptions<T = unknown> extends HttpRequestOptions<T> {
+	/** Default `POST`. */
+	method?: "POST" | "PUT" | "PATCH";
+}
+
+/** An upload under way: the promise of its answer, and what to show meanwhile. */
+export interface Upload<T> extends Promise<T> {
+	/**
+	 * How much was sent, from 0 to 1. Goes from 0 to 1 at once where the runtime
+	 * cannot measure it (outside a browser, or with `credentials: "omit"`).
+	 */
+	readonly progress: ReadSignal<number>;
+	/** Give up: the promise rejects with an `AbortError` (see `isAbortError`). */
+	abort(): void;
+}
+
+export interface HttpBlobOptions extends Omit<HttpRequestOptions, "parse"> {
+	/** Default `GET`. */
+	method?: string;
+	/** What to send, for an export asked with a `POST`. */
+	body?: unknown;
+}
+
+/** A file the server sent. */
+export interface ReceivedFile {
+	readonly blob: Blob;
+	/** Its media type, `""` when the server gave none. */
+	readonly type: string;
+	/**
+	 * Its name in `Content-Disposition`, or `null`. Another origin has to expose
+	 * that header (`Access-Control-Expose-Headers`) for the page to read it.
+	 */
+	readonly name: string | null;
+}
+
+export interface HttpDownloadOptions extends HttpBlobOptions {
+	/** The name to save under when the server gives none. */
+	filename?: string;
+}
+
+/** What {@link HttpClient.track} knows of a request. */
+export interface TrackedRequest {
+	/** The URL as the caller wrote it. */
+	readonly url: string;
+	/** Does it leave the client's own origin, without its credentials? */
+	readonly foreign: boolean;
+	/** The caller asked that a refusal not be told. */
+	readonly quiet: boolean;
+}
+
+/** Where a request goes and with what headers, however it is then sent. */
+interface PreparedRequest {
+	readonly url: string;
+	readonly headers: Record<string, string>;
+	readonly credentials: RequestCredentials | undefined;
+	readonly timeout: number | undefined;
+	readonly foreign: boolean;
 }
 
 /**
@@ -190,6 +257,26 @@ async function parseBody(response: Response): Promise<unknown> {
 	return text;
 }
 
+async function refusal(
+	response: Response,
+): Promise<E_AURORA_HTTP_REQUEST_FAILED> {
+	return new E_AURORA_HTTP_REQUEST_FAILED(response, await parseBody(response));
+}
+
+/** The parsed body of a 2xx; anything else throws. */
+async function readAnswer<T>(
+	response: Response,
+	parse: ((raw: unknown) => T) | undefined,
+): Promise<T> {
+	if (!response.ok) throw await refusal(response);
+	const data = await parseBody(response);
+	// `parse` validates at runtime; without it, `T` is the caller's
+	// unchecked assertion of the response shape (the usual HTTP boundary).
+	// NAMED CAST: the HTTP boundary. Without `parse`, `T` is the caller's
+	// own claim about the response shape, which nothing here can check.
+	return parse ? parse(data) : (data as T);
+}
+
 export class HttpClient {
 	readonly #baseURL: string;
 	readonly #headers: Record<string, string>;
@@ -278,6 +365,78 @@ export class HttpClient {
 		return this.#request("PATCH", url, body, options);
 	}
 
+	/**
+	 * Send files, with their fields: `{ file, kind: "invoice" }`. Give a list for
+	 * several files under one name; `null` and `undefined` are left out. A
+	 * `FormData` is sent as it is.
+	 *
+	 *     const sending = api.upload("/documents", { file })
+	 *     sending.progress()          // 0 to 1
+	 *     sending.abort()
+	 *     const saved = await sending
+	 */
+	upload<T>(
+		url: string,
+		fields: UploadFields | FormData,
+		options: HttpUploadOptions<T> = {},
+	): Upload<T> {
+		const request = this.#prepare(url, options);
+		// The browser writes this one, with the boundary it chose.
+		deleteHeader(request.headers, "content-type");
+		const sending = sendForm({
+			...request,
+			method: options.method ?? "POST",
+			fields,
+			signal: options.signal,
+		});
+		const answer = this.#tracked(url, request, options, async () =>
+			readAnswer(await sending.response, options.parse),
+		);
+		return Object.assign(answer, {
+			progress: sending.progress,
+			abort: sending.abort,
+		});
+	}
+
+	/**
+	 * Fetch a file: its bytes, its type, and the name the server gives it. To show
+	 * it (`URL.createObjectURL(file.blob)`) or read it; `download` saves it.
+	 */
+	async blob(
+		url: string,
+		options: HttpBlobOptions = {},
+	): Promise<ReceivedFile> {
+		const { method = "GET", body, ...rest } = options;
+		const request = this.#prepare(url, rest);
+		return this.#tracked(url, request, rest, async () => {
+			const response = await this.#fetch(method, request, body, rest);
+			if (!response.ok) throw await refusal(response);
+			const blob = await response.blob();
+			return {
+				blob,
+				type: blob.type,
+				name: fileNameFrom(response.headers.get("content-disposition")),
+			};
+		});
+	}
+
+	/**
+	 * Fetch a file and save it on the person's device, under the server's name for
+	 * it, else `filename`, else the end of the URL. A refusal rejects: the page stays where it is, where a
+	 * link would have replaced it with the error.
+	 */
+	async download(
+		url: string,
+		options: HttpDownloadOptions = {},
+	): Promise<void> {
+		if (typeof document === "undefined") {
+			throw new E_AURORA_NO_BROWSER(["download()"]);
+		}
+		const { filename, ...rest } = options;
+		const file = await this.blob(url, rest);
+		saveFile(file.name ?? filename ?? fileNameFromUrl(url), file.blob);
+	}
+
 	/** Send a request and return the raw `Response` (no parsing, no throw on non-2xx). */
 	raw(
 		method: string,
@@ -323,6 +482,17 @@ export class HttpClient {
 	 * to send them there on purpose. `token: null` means no token.
 	 */
 	extend(options: HttpClientOptions): HttpClient {
+		return new HttpClient(this.derive(options).options);
+	}
+
+	/**
+	 * @internal The options of {@link extend}, and whether what belongs to this
+	 * client's session may go with them.
+	 */
+	protected derive(options: HttpClientOptions): {
+		options: HttpClientOptions;
+		keepCredentials: boolean;
+	} {
 		const baseURL = options.baseURL ?? this.#baseURL;
 		const keepCredentials =
 			options.allowCrossOriginAuth === true ||
@@ -340,7 +510,7 @@ export class HttpClient {
 			}
 		}
 		const inheritedToken = keepCredentials ? this.#token : undefined;
-		return new HttpClient({
+		const derived: HttpClientOptions = {
 			baseURL,
 			headers: { ...inherited, ...options.headers },
 			token: options.token !== undefined ? options.token : inheritedToken,
@@ -351,7 +521,29 @@ export class HttpClient {
 			xsrf: options.xsrf ?? this.#xsrf.xsrf,
 			xsrfCookieName: options.xsrfCookieName ?? this.#xsrf.xsrfCookieName,
 			xsrfHeaderName: options.xsrfHeaderName ?? this.#xsrf.xsrfHeaderName,
-		});
+		};
+		return { options: derived, keepCredentials };
+	}
+
+	/**
+	 * @internal Every request whose failure rejects goes through here: what
+	 * `createApi()` adds to know of a refusal.
+	 */
+	protected track<T>(
+		_request: TrackedRequest,
+		send: () => Promise<T>,
+	): Promise<T> {
+		return send();
+	}
+
+	#tracked<T>(
+		url: string,
+		request: PreparedRequest,
+		options: HttpRequestOptions<never> | HttpRequestOptions<T>,
+		send: () => Promise<T>,
+	): Promise<T> {
+		const quiet = options.onUnauthorized === false;
+		return this.track({ url, foreign: request.foreign, quiet }, send);
 	}
 
 	#resolveToken(override?: string | null): string | null | undefined {
@@ -384,12 +576,19 @@ export class HttpClient {
 		return `${head}${head.includes("?") ? "&" : "?"}${qs}${fragment}`;
 	}
 
-	#send(
+	async #send(
 		method: string,
 		url: string,
 		body: unknown,
 		options: HttpRequestOptions,
 	): Promise<Response> {
+		return this.#fetch(method, this.#prepare(url, options), body, options);
+	}
+
+	#prepare(
+		url: string,
+		options: Omit<HttpRequestOptions, "parse">,
+	): PreparedRequest {
 		const finalUrl = this.#buildUrl(url, options.query);
 		const crossOrigin = isCrossOriginRequest(finalUrl, this.#baseURL);
 		const allowCrossOriginAuth =
@@ -430,6 +629,21 @@ export class HttpClient {
 			}
 		}
 
+		return {
+			url: finalUrl,
+			headers,
+			credentials: options.credentials ?? this.#credentials,
+			timeout: options.timeout ?? this.#timeout,
+			foreign: crossOrigin && !allowCrossOriginAuth,
+		};
+	}
+
+	#fetch(
+		method: string,
+		{ url, headers, credentials, timeout }: PreparedRequest,
+		body: unknown,
+		options: { readonly signal?: AbortSignal },
+	): Promise<Response> {
 		let payload: BodyInit | undefined;
 		if (body !== undefined && body !== null) {
 			if (isBodyInit(body)) {
@@ -443,19 +657,12 @@ export class HttpClient {
 			}
 		}
 
-		const timeout = options.timeout ?? this.#timeout;
 		const signal = combineSignals([
 			options.signal,
 			timeout !== undefined ? AbortSignal.timeout(timeout) : undefined,
 		]);
 
-		return fetch(finalUrl, {
-			method,
-			headers,
-			body: payload,
-			signal,
-			credentials: options.credentials ?? this.#credentials,
-		});
+		return fetch(url, { method, headers, body: payload, signal, credentials });
 	}
 
 	async #request<T>(
@@ -464,14 +671,13 @@ export class HttpClient {
 		body: unknown,
 		options: HttpRequestOptions<T> = {},
 	): Promise<T> {
-		const response = await this.#send(method, url, body, options);
-		const data = await parseBody(response);
-		if (!response.ok) throw new E_AURORA_HTTP_REQUEST_FAILED(response, data);
-		// `parse` validates at runtime; without it, `T` is the caller's
-		// unchecked assertion of the response shape (the usual HTTP boundary).
-		// NAMED CAST: the HTTP boundary. Without `parse`, `T` is the caller's
-		// own claim about the response shape, which nothing here can check.
-		return options.parse ? options.parse(data) : (data as T);
+		const request = this.#prepare(url, options);
+		return this.#tracked(url, request, options, async () =>
+			readAnswer(
+				await this.#fetch(method, request, body, options),
+				options.parse,
+			),
+		);
 	}
 }
 

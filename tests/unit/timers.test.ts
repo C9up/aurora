@@ -1,0 +1,269 @@
+/**
+ * `interval`, `timeout` and `debounce` end with what started them: a component,
+ * an effect's run, or nothing at all on the server.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as core from "../../src/core.js";
+import {
+	component,
+	debounce,
+	effect,
+	html,
+	interval,
+	render,
+	renderToString,
+	signal,
+	timeout,
+} from "../../src/index.js";
+
+let host: HTMLElement;
+
+beforeEach(() => {
+	vi.useFakeTimers();
+	host = document.createElement("div");
+});
+
+afterEach(() => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+});
+
+/** Render a component whose setup is `setup`; returns its unmount. */
+function mounted(setup: () => void): () => void {
+	const Page = component(() => {
+		setup();
+		return html`<p>x</p>`;
+	});
+	return render(Page(), host);
+}
+
+it("are exported by the host-free core", () => {
+	expect(core.interval).toBe(interval);
+	expect(core.timeout).toBe(timeout);
+	expect(core.debounce).toBe(debounce);
+});
+
+describe("aurora > interval", () => {
+	it("calls every ms until the component unmounts", () => {
+		const tick = vi.fn();
+		const unmount = mounted(() => interval(tick, 100));
+		expect(tick).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(250);
+		expect(tick).toHaveBeenCalledTimes(2);
+		unmount();
+		vi.advanceTimersByTime(1000);
+		expect(tick).toHaveBeenCalledTimes(2);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("stopped before the component is mounted, never starts", () => {
+		mounted(() => interval(() => {}, 100)());
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("starts again with the effect it is in, one at a time", () => {
+		const every = signal(100);
+		const tick = vi.fn();
+		const stop = effect(() => {
+			interval(tick, every());
+		});
+		every(1000);
+		expect(vi.getTimerCount()).toBe(1);
+		vi.advanceTimersByTime(999);
+		expect(tick).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		expect(tick).toHaveBeenCalledTimes(1);
+		stop();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("waits for a promise before calling again", async () => {
+		let answer: () => void = () => {};
+		const read = vi.fn(
+			() =>
+				new Promise<void>((resolve) => {
+					answer = resolve;
+				}),
+		);
+		const stop = interval(read, 100);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(read).toHaveBeenCalledTimes(1);
+		answer();
+		await vi.advanceTimersByTimeAsync(100);
+		expect(read).toHaveBeenCalledTimes(2);
+		stop();
+	});
+
+	it("goes on after a call that failed, and reports the failure", async () => {
+		const failures: unknown[] = [];
+		const report = (reason: unknown) => failures.push(reason);
+		process.on("unhandledRejection", report);
+		try {
+			const read = vi.fn(async () => {
+				if (read.mock.calls.length === 1) throw new Error("offline");
+			});
+			const stop = interval(read, 100);
+			await vi.advanceTimersByTimeAsync(300);
+			stop();
+			expect(read).toHaveBeenCalledTimes(3);
+			vi.useRealTimers();
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			expect(failures).toEqual([new Error("offline")]);
+		} finally {
+			process.off("unhandledRejection", report);
+		}
+	});
+
+	it("stops when told, any number of times", () => {
+		const tick = vi.fn();
+		const stop = interval(tick, 100);
+		stop();
+		stop();
+		vi.advanceTimersByTime(500);
+		expect(tick).not.toHaveBeenCalled();
+	});
+});
+
+describe("aurora > timeout", () => {
+	it("calls once", () => {
+		const fn = vi.fn();
+		mounted(() => timeout(fn, 100));
+		vi.advanceTimersByTime(1000);
+		expect(fn).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not call after unmount, nor once stopped", () => {
+		const fn = vi.fn();
+		mounted(() => timeout(fn, 100))();
+		const stop = timeout(fn, 100);
+		stop();
+		stop();
+		vi.advanceTimersByTime(1000);
+		expect(fn).not.toHaveBeenCalled();
+	});
+
+	it("starts again with the effect it is in", () => {
+		const text = signal("a");
+		const seen: string[] = [];
+		effect(() => {
+			const now = text();
+			timeout(() => seen.push(now), 100);
+		});
+		text("b");
+		vi.advanceTimersByTime(1000);
+		expect(seen).toEqual(["b"]);
+	});
+});
+
+describe("aurora > debounce", () => {
+	it("calls once, with the last arguments, after a silence", () => {
+		const find = vi.fn();
+		const search = debounce(find, 100);
+		search("a");
+		vi.advanceTimersByTime(99);
+		search("ab");
+		vi.advanceTimersByTime(99);
+		expect(find).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		expect(find.mock.calls).toEqual([["ab"]]);
+	});
+
+	it("cancel() forgets the waiting call, flush() makes it now", () => {
+		const find = vi.fn();
+		const search = debounce(find, 100);
+		search("a");
+		search.cancel();
+		search.flush();
+		vi.advanceTimersByTime(200);
+		expect(find).not.toHaveBeenCalled();
+		search("b");
+		search.flush();
+		search.flush();
+		vi.advanceTimersByTime(200);
+		expect(find.mock.calls).toEqual([["b"]]);
+	});
+
+	it("never calls after unmount, not even for a call made later", () => {
+		const find = vi.fn();
+		let search = debounce(find, 100);
+		const unmount = mounted(() => {
+			search = debounce(find, 100);
+		});
+		search("a");
+		unmount();
+		search("b");
+		search.flush();
+		vi.advanceTimersByTime(1000);
+		expect(find).not.toHaveBeenCalled();
+	});
+
+	it("drops the waiting call when the effect it is in runs again", () => {
+		const find = vi.fn();
+		const page = signal(1);
+		effect(() => {
+			debounce(find, 100)(page());
+		});
+		page(2);
+		vi.advanceTimersByTime(1000);
+		expect(find.mock.calls).toEqual([[2]]);
+	});
+
+	it("flushed in an effect, subscribes it to nothing", () => {
+		const other = signal(0);
+		let runs = 0;
+		effect(() => {
+			runs++;
+			const read = debounce(() => other(), 100);
+			read();
+			read.flush();
+		});
+		other(1);
+		expect(runs).toBe(1);
+	});
+});
+
+describe("aurora > timers > on the server", () => {
+	it("start nothing while a page is turned into a string", () => {
+		const fn = vi.fn();
+		const start = vi.spyOn(globalThis, "setInterval");
+		const once = vi.spyOn(globalThis, "setTimeout");
+		const Page = component(() => {
+			interval(fn, 1);
+			timeout(fn, 1);
+			return html`<p>${() => {
+				interval(fn, 1);
+				debounce(fn, 1)();
+				return "x";
+			}}</p>`;
+		});
+		renderToString(Page());
+		expect(start).not.toHaveBeenCalled();
+		expect(once).not.toHaveBeenCalled();
+		// And the render over, they work again.
+		interval(fn, 1)();
+		expect(start).toHaveBeenCalledTimes(1);
+	});
+
+	it("start nothing for a page that is built and never rendered", () => {
+		const Page = component(() => {
+			interval(() => {}, 1);
+			effect(() => {
+				interval(() => {}, 1);
+			});
+			return html`<p>x</p>`;
+		});
+		Page();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("start again after a render that threw", () => {
+		const Page = component(() => {
+			throw new Error("no");
+		});
+		expect(() => renderToString(html`${Page()}`)).toThrow("no");
+		const fn = vi.fn();
+		timeout(fn, 1);
+		vi.advanceTimersByTime(1);
+		expect(fn).toHaveBeenCalledTimes(1);
+	});
+});

@@ -65,6 +65,369 @@ export default class DashboardController {
 }
 ```
 
+## Reaching an element: `ref`
+
+Bind `ref=${…}` to get the element a template made. Do not look it up by id or
+selector: a selector can find another instance's element, or none.
+
+```ts
+import { component, html, onMount, ref } from '@c9up/aurora'
+
+const Search = component(() => {
+  const field = ref<HTMLInputElement>()
+  onMount(() => field()?.focus())
+  return html`<input ref=${field} type="search">`
+})
+```
+
+`field()` is a signal of `HTMLInputElement | null`. It is filled once the element
+is in the document, before any `onMount`, and is `null` on the server and after
+the element has gone. An `effect` that reads it runs again when the element
+arrives, for example when a slot shows it later.
+
+Pass a function when there are several elements, such as the rows of a list. It is
+called with each element, and what it returns is called when that element goes:
+
+```ts
+each(items, (item) => item.id, (item) => html`
+  <li ref=${(el: HTMLElement) => {
+    observer.observe(el)
+    return () => observer.unobserve(el)
+  }}>${() => item().name}</li>
+`)
+```
+
+- A ref holds one element: bound to several, it holds the last one.
+- Pass a ref to a child component as a prop, and the child binds it.
+- In the function `onMount` returns, the ref may already be `null`: keep the
+  element in a `const` if the teardown needs it.
+- The server writes nothing for `ref=${…}` and never calls the function.
+
+## Stopping what a component started: `onCleanup`
+
+Register the end of a thing next to its start. `onCleanup` runs when the
+component unmounts, or, inside an `effect` or a `memo`, before each re-run and
+when it is disposed.
+
+```ts
+const Clock = component(() => {
+  const now = signal(new Date())
+  const timer = setInterval(() => now(new Date()), 1000)
+  onCleanup(() => clearInterval(timer))
+  return html`<time>${() => now().toLocaleTimeString()}</time>`
+})
+```
+
+It returns a function that runs the cleanup at once, and only once:
+
+```ts
+const stop = onCleanup(() => socket.close())
+// later, before the component unmounts
+stop()
+```
+
+| | Where to call it | When it runs | On the server |
+|---|---|---|---|
+| `onCleanup(fn)` | setup, `onMount`, an effect, a memo, a list row | when that ends, or runs again | runs once the page is rendered |
+| `onUnmount(fn)` | setup only, throws elsewhere | at unmount | never |
+| the function `onMount` returns | in `onMount` | at unmount, if the hook ran | never |
+
+Use `onCleanup` for what setup starts on both sides, and `onMount` for what only
+a browser has, such as a listener on `window`. An error thrown by an `onCleanup`
+function is swallowed, so that the other cleanups still run.
+
+Called where nothing ends (an event handler, after an `await`, outside any
+component), the function does not run by itself. A page served by aurora in
+development warns about it in the console, once per place. With your own
+bundler, set `globalThis.__AURORA_DEV__ = true` in development to get it.
+
+### Listeners and timers: `on`, `interval`, `timeout`, `debounce`
+
+The same things, with the cleanup already in them. They end with the component,
+the effect or the list row they are started in.
+
+```ts
+// before
+onMount(() => {
+  const onKey = (event: KeyboardEvent) => { … }
+  window.addEventListener('keydown', onKey)
+  const timer = setInterval(read, 2000)
+  return () => {
+    window.removeEventListener('keydown', onKey)
+    clearInterval(timer)
+  }
+})
+
+// after, in the setup
+on('window', 'keydown', (event) => { … })
+interval(read, 2000)
+```
+
+```ts
+// before
+onMount(() => {
+  const timer = setTimeout(() => saved(false), 3000)
+  return () => clearTimeout(timer)
+})
+
+// after
+timeout(() => saved(false), 3000)
+```
+
+```ts
+// before
+let timer
+const onInput = () => {
+  clearTimeout(timer)
+  timer = setTimeout(search, 300)
+}
+onMount(() => () => clearTimeout(timer))
+
+// after
+const onInput = debounce(search, 300)
+```
+
+- `on(target, type, listener, options?)` takes `'window'`, `'document'`, any
+  `EventTarget`, or a `ref`. It follows a ref: it listens when the element
+  arrives and lets go when it leaves. The event is typed from the target and the
+  name.
+- `interval(fn, ms)` does not call an async `fn` again while it is pending.
+- `timeout(fn, ms)` calls once.
+- `debounce(fn, ms)` returns `fn` held back until `ms` after the last call, with
+  `cancel()` and `flush()`. Once the component is gone it never calls.
+
+The first three return a function that stops them early. None of them starts
+anything on the server, so they need no `typeof window` around them: a
+component's timers begin when it is mounted. Outside a component nothing ends
+them but that function.
+
+## Events: modifiers and shortcuts
+
+Write in the event's name what a listener would start with:
+
+```ts
+html`<form @submit.prevent=${save}>
+  <input @keydown.enter=${add} @keydown.escape=${clear}>
+</form>`
+```
+
+| Modifier | |
+|---|---|
+| `.prevent` | calls `preventDefault()` |
+| `.stop` | calls `stopPropagation()` |
+| `.once` | only the first time |
+| `.self` | only if the event started on this element, not inside it |
+| `.enter` `.escape` (or `.esc`) `.space` `.tab` `.backspace` `.delete` `.up` `.down` `.left` `.right` `.home` `.end` `.pageup` `.pagedown` | on `keydown` and `keyup`: only for this key. Several mean any of them |
+| `.mod` `.ctrl` `.meta` `.alt` `.shift` | on `keydown` and `keyup`: only while it is held. `mod` is Cmd on a Mac and Ctrl elsewhere |
+
+They combine in any order: filters come first, so `@keydown.prevent.enter`
+leaves the other keys alone. A key pressed to accept a character being composed
+(Japanese, Chinese…) does not count. A name that ends in anything else is an
+event of your own, listened to whole: `@app.saved`.
+
+`hotkey` is for the whole page, and ends with the component:
+
+```ts
+hotkey('mod+k', openSearch)
+hotkey(['/', 'mod+f'], (event) => field()?.focus())
+```
+
+It takes the same names, plus letters, digits, signs, `f1` to `f12` and `plus`
+for the `+` key. It wants exactly the keys written, and prevents what the browser
+does with them. By default it does not fire while an input method composes a
+character, nor again while the keys are held, nor, without Ctrl, Cmd or Alt,
+while the person types in a field. The options `composing`, `repeat`, `typing`
+and `prevent` change each of these.
+
+A name aurora does not know is reported in the console in development.
+
+## Loading data: `resource`
+
+`resource` loads what a component shows, and keeps it up to date:
+
+```ts
+const query = signal('')
+const logs = resource(
+  () => ({ app: props.app, text: query() }),
+  ({ app, text }, { signal }) => http.get<Log[]>(`/apps/${app}/logs`, { query: { text }, signal }),
+  { every: 2000 },
+)
+
+html`${() => logs.loading() ? Spinner() : null}
+  ${() => logs.data()?.map(line)}
+  ${() => logs.error() ? Retry({ onClick: logs.reload }) : null}`
+```
+
+- The first function reads the signals the load depends on. When they change, it
+  loads again and aborts the load that is out of date. Leave it out when there
+  are none.
+- It answers `null`, `undefined` or `false` to pause: `() => tab() === 'logs' && props.app`.
+- `every` loads again that long after the last load ended, so loads never
+  overlap. It waits while the page is hidden. Give a function to choose from the
+  data: `(job) => job?.done ? null : 1000`.
+- `initial` is data the server already gave: `{ initial: props.logs }`. The page
+  shows it and makes no first load.
+- `data` stays while another load runs and if it fails. A refresh that brings
+  equal data re-renders nothing.
+- `loading` is about a load someone waits for, not a refresh from `every`.
+- Nothing loads on the server. Call it in a component's setup, so that it ends.
+
+Use `resource` for what the page shows, which loads by itself. Use `command` for
+what a person launches, once each time: save, delete, send. After a command
+succeeds, `resource.reload()` brings the new state.
+
+## Calling the server: `createApi` and `Service`
+
+An app declares its client once, and its services extend a class:
+
+```ts
+// services/api.ts
+import { createApi } from '@c9up/aurora/api'
+import { redirect, storage } from '@c9up/aurora'
+
+export const api = createApi({
+  token: () => storage.get('token'), // leave it out with a cookie session
+  onUnauthorized: () => redirect('/login'),
+})
+```
+
+```ts
+// services/client.ts
+import { Service } from '@c9up/aurora/api'
+import { api } from './api.js'
+
+class ClientService extends Service {
+  prefix = 'client'
+
+  list() {
+    return this.call<Client[]>('list') // the RPC method client.list
+  }
+  setPhoto(id: string, file: File) {
+    return this.api.upload(`/clients/${id}/photo`, { file })
+  }
+}
+
+export const clientService = new ClientService(api)
+```
+
+`ream make:page-service client` writes both files, `api` only when there is none,
+and the service with `list()` alone: the other methods are yours to add. It is
+JavaScript, as pages are; `--ts` writes TypeScript for an app that
+compiles them. An app configured before this command existed adds
+`() => import('@c9up/aurora/commands')` to `commands` in its `reamrc.ts`.
+
+Without them, each service file repeats this before its first method:
+
+```ts
+const client = http.extend({ token: () => storage.get('token') })
+const rpc = createRpcClient({ http: client })
+```
+
+- `api` is an `HttpClient` (`get`, `post`, `put`, `patch`, `delete`, `attempt`,
+  `raw`) with `call(method, params)` and `notify` for RPC, sent to `/rpc` unless
+  `rpcUrl` says otherwise.
+- `call<T>()` says what you expect and checks nothing. Pass `{ parse }` to check.
+- The verbs are on `this.api` so that a service can have an `upload` of its own.
+- Give `command` a function, not the method, which would lose its `this`:
+  `command((id, file) => clientService.setPhoto(id, file))`.
+- A test gives a service another client:
+  `new ClientService(Object.assign(createApi(), { call: async () => [] }))`.
+- With TypeScript's `noImplicitOverride`, write `override prefix = 'client'`.
+
+### When the session is over
+
+`onUnauthorized` runs on an HTTP 401 and on ream's RPC code -32001, once for
+requests refused together. The caller still gets the error. It does not run for a
+403, for another origin, or for a request made with `{ onUnauthorized: false }`:
+give that one to the sign-in form, whose 401 is about the password.
+
+If your RPC handlers throw codes of their own, or use -32001 for something else,
+say which errors count:
+
+```ts
+isUnauthorized: (error) => isRpcError(error) && error.code === -32000
+```
+
+A page that needs a session just loads what it shows:
+
+```ts
+const Clients = component(() => {
+  const clients = resource(() => clientService.list())
+  return html`
+    ${() => clients.data()?.map((client) => html`<p>${client.name}</p>`)}
+    ${() => clients.error() ? html`<p>${errorMessage(clients.error(), 'The clients could not be loaded')}</p>` : null}`
+})
+```
+
+When the session is over, `list()` is refused, `onUnauthorized` sends the person
+to `/login`, and `clients.error()` is set until the page is left. The page has no
+check of its own.
+
+### What to tell the person
+
+```ts
+const save = command((id: string, file: File) => clientService.setPhoto(id, file)).onFail((error) => {
+  refused(fieldErrors(error))                          // { file: 'Too large' }
+  notice(errorMessage(error, 'The photo was not saved'))
+})
+```
+
+Both read REST and RPC errors and never throw. `errorMessage` gives the fallback
+when there is nothing meant for a person: offline, a crash of the server. Without
+a fallback it gives the word "Error", so write one. In a `form()`, give the
+fields' messages to `setErrors`.
+
+### Sending and saving files
+
+```ts
+const Documents = component(() => {
+  const sending = signal<Upload<Doc> | null>(null)
+  const notice = signal('')
+
+  async function send(file: File) {
+    const upload = api.upload<Doc>('/documents', { file, kind: 'invoice' })
+    sending(upload)
+    try {
+      notice(`${(await upload).name} was sent`)
+    } catch (error) {
+      if (!isAbortError(error)) notice(errorMessage(error, 'The file was not sent'))
+    } finally {
+      sending(null)
+    }
+  }
+
+  return html`
+    <input type="file" @change=${(event: Event) => {
+      const file = event.target instanceof HTMLInputElement ? event.target.files?.[0] : undefined
+      if (file) void send(file)
+    }}>
+    ${() => {
+      const upload = sending()
+      return upload && html`
+        <progress max="1" .value=${upload.progress}></progress>
+        <button @click=${() => upload.abort()}>Cancel</button>`
+    }}
+    <p role="status">${notice}</p>`
+})
+```
+
+- `progress` is a signal from 0 to 1. It is measured with `XMLHttpRequest`: where
+  there is none (on the server), or with `credentials: 'omit'`, which it cannot
+  honour, it stays at 0 until the file is sent.
+
+```ts
+await api.download(`/documents/${id}/download`, { filename: 'invoice.pdf' })
+const { blob, type, name } = await api.blob(`/documents/${id}/download`) // to show it
+saveFile('clients.csv', csv, 'text/csv') // what the page already has
+```
+
+- A field is a file, a text, a number, a boolean, or a list of those; `null` and
+  `undefined` are left out. For several files, name the field as the server
+  expects it: `{ 'photos[]': input.files }`.
+- `download` saves under the server's name, else `filename`, else the end of the
+  URL. A refusal rejects, and the page stays where it is.
+- `upload`, `blob` and `download` are on every `HttpClient`, `http` included.
+
 ## Dev live-reload (HMR)
 
 Pages are dynamic-imported per request; aurora dev-busts the page module by mtime, but a page's **transitive** imports (components/layouts/services) stay cached until you restart. Enable graph-aware SSR HMR with [`hot-hook`](https://github.com/Julien-R44/hot-hook):
@@ -87,7 +450,8 @@ Editing a page or any component it imports now hot-reloads the SSR with no resta
 
 ## Entry points
 
-- `@c9up/aurora` — main API: reactive primitives (`signal`/`effect`/`html`/`component`/`hydrate`) plus the client toolkit — `WebStorage`/`persistedSignal`, reactive browser signals (`prefersDark`/`online`/`windowSize`/…), SPA navigation (`navigate`/`queryParam`), `cookie`/`clipboard`/`share`, the `HttpClient` fetch wrapper, `command()` (async action + reactive loading/data/error), `form()` (reactive form controller; optional rune validation + rosetta i18n), `urlFor()` (isomorphic named-route URLs, paired with Ream's `router.namedManifest()`), `cn()` (zero-dependency Tailwind v4 class merge — `clsx` + `tailwind-merge` reimplemented; `extendTheme()` tells it the shadow and font-size names of your own `@theme`), and motion values (`MotionValue`, bound with `motion=${…}` / `scroll-y=${…}`: Web Animations on the compositor in the browser, the UI thread on a phone through orbit)
+- `@c9up/aurora` — main API: reactive primitives (`signal`/`effect`/`html`/`component`/`ref`/`hydrate`) plus the client toolkit — `WebStorage`/`persistedSignal`, reactive browser signals (`prefersDark`/`online`/`windowSize`/…), SPA navigation (`navigate`/`queryParam`), `cookie`/`clipboard`/`share`, the `HttpClient` fetch wrapper, `command()` (async action + reactive loading/data/error), `form()` (reactive form controller; optional rune validation + rosetta i18n), `urlFor()` (isomorphic named-route URLs, paired with Ream's `router.namedManifest()`), `cn()` (zero-dependency Tailwind v4 class merge — `clsx` + `tailwind-merge` reimplemented; `extendTheme()` tells it the shadow and font-size names of your own `@theme`), and motion values (`MotionValue`, bound with `motion=${…}` / `scroll-y=${…}`: Web Animations on the compositor in the browser, the UI thread on a phone through orbit)
+- `@c9up/aurora/api` — `createApi()` (one client for REST and RPC) and `Service`
 - `@c9up/aurora/rpc` — `createRpcClient()` (JSON-RPC 2.0)
 - `@c9up/aurora/provider` — Ream IoC provider
 - `@c9up/aurora/services/main` — container service accessor

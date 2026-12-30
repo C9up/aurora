@@ -83,6 +83,8 @@ export {
 // over node_modules) does not transform an export namespace, and the bundle fails.
 import * as errors from "./errors.js";
 
+export { errorMessage, fieldErrors } from "./failure.js";
+export { saveFile } from "./files.js";
 export type {
 	FieldErrors,
 	Form,
@@ -92,11 +94,17 @@ export type {
 	FormValidate,
 } from "./form.js";
 export { form } from "./form.js";
+export { type HotkeyOptions, hotkey } from "./hotkey.js";
 export { html, isTemplateResult } from "./html.js";
 export type {
+	HttpBlobOptions,
 	HttpClientOptions,
+	HttpDownloadOptions,
 	HttpRequestOptions,
 	HttpResult,
+	HttpUploadOptions,
+	ReceivedFile,
+	Upload,
 } from "./http.js";
 export {
 	HttpClient,
@@ -171,6 +179,13 @@ export {
 	setMotionDriver,
 	type TimingOptions,
 } from "./motion.js";
+export {
+	type EventNameOf,
+	type EventOf,
+	type EventsOf,
+	on,
+	type TargetSource,
+} from "./on.js";
 /** With `visits` on: run code when a visit leaves the page (the document stays). */
 export { onPageLeave } from "./pageLifecycle.js";
 export {
@@ -184,6 +199,7 @@ export {
 	signal,
 	untrack,
 } from "./reactive.js";
+export { type Ref, ref } from "./ref.js";
 export { type Disposer, render } from "./render.js";
 export {
 	countRerenders,
@@ -193,12 +209,21 @@ export {
 	type RerenderOptions,
 } from "./rerenders.js";
 export {
+	type LoadContext,
+	type Paused,
+	type Resource,
+	type ResourceOptions,
+	resource,
+} from "./resource.js";
+export {
 	type AuroraHttpContext,
 	type AuroraResponse,
 	type AuroraRouteConfig,
 	auroraRoute,
 } from "./route.js";
 export { renderToString } from "./ssr.js";
+export { type Debounced, debounce, interval, timeout } from "./timers.js";
 export type { TemplateResult } from "./types.js";
+export type { UploadFields, UploadValue } from "./upload.js";
 export { getRouteManifest, setRouteManifest, urlFor } from "./url.js";
 export { errors };

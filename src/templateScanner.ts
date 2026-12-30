@@ -1539,7 +1539,7 @@ function rawTextMessage(scanner: TemplateScanner): string {
 
 /** A directive a slot is the value of, as {@link prepareTemplate} reads it. */
 export interface TrailingDirective {
-	/** The directive as written: `@click`, `?disabled`, `.value`. */
+	/** The directive as written: `@click`, `?disabled`, `.value`; or `ref`. */
 	readonly name: string;
 	/** Its quote, `""` when unquoted. The next segment opens with it. */
 	readonly quote: '"' | "'" | "";
@@ -1682,7 +1682,7 @@ function readDirectives(
 			if (scanner.attributeCount !== before) nameAt = k;
 			k += fed.length;
 		}
-		found.push(directiveAt(scanner, segment, nameAt));
+		found.push(directiveAt(scanner, segment, nameAt, strings[i + 1] ?? ""));
 	}
 	return found;
 }
@@ -1692,6 +1692,7 @@ function directiveAt(
 	scanner: TemplateScanner,
 	segment: string,
 	nameAt: number,
+	after: string,
 ): TrailingDirective | undefined {
 	const position = scanner.position;
 	if (position !== "quoted-value" && position !== "unquoted-value") {
@@ -1700,7 +1701,9 @@ function directiveAt(
 	// The slot must open the value, of an attribute named in this segment.
 	if (nameAt < 0 || scanner.valueLength !== 0) return undefined;
 	const sigil = segment.charAt(nameAt);
-	if (sigil !== "@" && sigil !== "?" && sigil !== ".") return undefined;
+	const bound = sigil === "@" || sigil === "?" || sigil === ".";
+	// `ref` is the one binding with no sigil of its own: see below.
+	if (!bound && sigil !== "r" && sigil !== "R") return undefined;
 	let end = nameAt + 1;
 	while (end < segment.length && !endsAttributeName(segment.charAt(end))) {
 		end += 1;
@@ -1709,8 +1712,14 @@ function directiveAt(
 	while (from > 0 && isSpace(segment.charAt(from - 1))) from -= 1;
 	const last = segment.charAt(segment.length - 1);
 	const quote = position !== "quoted-value" ? "" : last === "'" ? "'" : '"';
+	const written = segment.slice(nameAt, end);
+	// Only when the slot is all of its value, as the browser's side decides it;
+	// with text around it, `ref` is an attribute like another.
+	if (!bound && (written.toLowerCase() !== "ref" || !after.startsWith(quote))) {
+		return undefined;
+	}
 	return {
-		name: segment.slice(nameAt, end),
+		name: bound ? written : "ref",
 		quote,
 		spelling: segment.slice(from),
 	};

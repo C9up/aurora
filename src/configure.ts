@@ -2,9 +2,10 @@
  * `ream configure @c9up/aurora` — install the page renderer in one command.
  *
  * Writes the provider, which binds the manager and mounts the `/__assets`
- * server middleware; `config/aurora.ts`, which says where the pages live; and
- * the router middleware that puts `ctx.aurora` on each request, without which
- * a controller's `aurora.render(...)` reads undefined. The asset middleware is
+ * server middleware; the `make:page-service` command; `config/aurora.ts`,
+ * which says where the pages live; and the router middleware that puts
+ * `ctx.aurora` on each request, without which a controller's
+ * `aurora.render(...)` reads undefined. The asset middleware is
  * not registered here: the provider installs it from `start()`, which runs
  * before the application's kernel, so it sits ahead of every app middleware
  * without depending on where a codemod puts a line.
@@ -18,6 +19,7 @@ import { stubsRoot } from "./stubs.js";
  */
 interface Codemods {
 	addProvider(importPath: string): Promise<void>;
+	registerCommand(importPath: string): Promise<void>;
 	registerMiddleware(
 		importPath: string,
 		options?: { tier?: "server" | "router"; position?: "before" | "after" },
@@ -32,6 +34,7 @@ interface Codemods {
 
 export async function configure(codemods: Codemods): Promise<void> {
 	await codemods.addProvider("@c9up/aurora/provider");
+	await codemods.registerCommand("@c9up/aurora/commands");
 	// FIRST on the router tier: the codemod appends by default, which would put
 	// it after the application's own router middleware — and one of those that
 	// renders a page through `ctx.aurora` (a guard showing a login page) would

@@ -484,6 +484,17 @@ export function onMount(fn: EffectCallback): void {
 }
 
 /**
+ * @internal Run `start` once the component whose setup is running is mounted,
+ * and now anywhere else. What it starts never starts on the server, which
+ * mounts nothing: not even for a render that fails, or never comes, and so
+ * would never have ended it.
+ */
+export function whenMounted(start: () => void): void {
+	if (contextStack.length > stackBase) onMount(start);
+	else start();
+}
+
+/**
  * Schedule a callback to run when the component unmounts. Equivalent
  * to the cleanup return of `onMount` but available without a paired
  * mount action.

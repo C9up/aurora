@@ -1,5 +1,6 @@
 import { playwright } from "@vitest/browser-playwright";
 import { defineConfig } from "vitest/config";
+import { fileServer } from "./tests/browser/support/fileServer.js";
 
 // Real-browser layer: runs the SSR↔hydration roundtrip in actual Chromium so the
 // browser's HTML parser (SVG foreign content, text-node merging, table tbody…) is
@@ -8,6 +9,7 @@ import { defineConfig } from "vitest/config";
 const executablePath = process.env.AURORA_CHROMIUM;
 
 export default defineConfig({
+	plugins: [fileServer()],
 	test: {
 		include: ["tests/browser/**/*.test.ts"],
 		browser: {
