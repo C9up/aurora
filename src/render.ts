@@ -48,6 +48,8 @@ import {
 } from "./reactive.js";
 import { bindRef } from "./ref.js";
 import { probe } from "./rerenders.js";
+import { isStyleObject } from "./style.js";
+import { bindStyleDom } from "./styleDom.js";
 import { assertNotMarkup, assertPropertyValue } from "./templateScanner.js";
 import {
 	type AttrSlot,
@@ -1828,7 +1830,9 @@ function changedByUser(el: Element, name: string): boolean {
 
 /**
  * `motion=${…}` and `scroll-y=${value}` are bindings, not attributes: they
- * drive the element's style from motion values (see motionDom.ts).
+ * drive the element's style from motion values (see motionDom.ts). So is a
+ * `style=${{ … }}` given an object: each property is bound on its own (see
+ * styleDom.ts).
  */
 export function bindsMotion(
 	slot: AttrSlot,
@@ -1843,6 +1847,10 @@ export function bindsMotion(
 	}
 	if (slot.name === "scroll-y") {
 		bindScrollDom(el, value, cleanups);
+		return true;
+	}
+	if (slot.name === "style" && isStyleObject(value)) {
+		bindStyleDom(el, value, cleanups);
 		return true;
 	}
 	return false;

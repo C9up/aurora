@@ -96,6 +96,18 @@ export {
 	type ResourceOptions,
 	resource,
 } from "./resource.js";
+/** Style objects: `style=${{ opacity, height… }}`, each value bound to the phase it touches. */
+export {
+	checkStyleValue,
+	isMotionKey,
+	isStyleObject,
+	readStyleObject,
+	STYLE_PHASES,
+	type StyleBinding,
+	type StyleEntry,
+	type StyleKey,
+	type StylePhase,
+} from "./style.js";
 export { type Debounced, debounce, interval, timeout } from "./timers.js";
 export type { Disposer, TemplateResult } from "./types.js";
 export { errors };

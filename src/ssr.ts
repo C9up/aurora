@@ -24,6 +24,7 @@ import {
 	SLOT_OPEN,
 	wholeValueCloser,
 } from "./ssrPlan.js";
+import { isStyleObject, styleText } from "./style.js";
 import {
 	assertBindable,
 	assertBindableProperty,
@@ -256,7 +257,7 @@ function followPlan(result: TemplateResult, plan: RenderPlan): string {
 					out += stringifyValue(values[step.slot], "quoted-value");
 					break;
 				}
-				const value = resolveOnce(values[step.slot]);
+				const value = resolveWhole(values[step.slot], whole.style);
 				if (whole.optional && isAbsent(value)) break;
 				out += whole.open + stringifyWhole(value, "quoted-value") + whole.close;
 				break;
@@ -288,6 +289,13 @@ function followPlan(result: TemplateResult, plan: RenderPlan): string {
 /** Does a slot that is a whole attribute value leave the attribute out? */
 function isAbsent(value: unknown): boolean {
 	return value === null || value === undefined || value === false;
+}
+
+/** A whole attribute value, resolved: the text of a style object for `style`. */
+function resolveWhole(value: unknown, style: boolean): unknown {
+	return style && isStyleObject(value)
+		? styleText(value, resolveOnce)
+		: resolveOnce(value);
 }
 
 /** The markup of a slot that is a whole attribute value, once resolved. */
@@ -560,7 +568,9 @@ function scanTemplate(
 				// attributes: nothing of them goes in the markup.
 				const binding =
 					scanner.attribute === "motion" || scanner.attribute === "scroll-y";
-				const resolved = binding ? null : resolveOnce(value);
+				const resolved = binding
+					? null
+					: resolveWhole(value, scanner.attribute === "style");
 				const spelled = isAbsent(resolved)
 					? attributeSpelling(segment, scanner.attribute)
 					: undefined;

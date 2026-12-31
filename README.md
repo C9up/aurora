@@ -443,6 +443,45 @@ saveFile('clients.csv', csv, 'text/csv') // what the page already has
   `upload: (file, { signal, onProgress }) =>
   api.upload('/documents', { file }, { signal, onUploadProgress: onProgress })`.
 
+## Style objects
+
+`style=${…}` takes an object too. Each value is bound to its own property, and
+the property says how much of the page a change touches:
+
+```js
+const y = new MotionValue(0)
+
+html`
+  <header style=${{
+    opacity: y.interpolate([0, 200], [1, 0.2]), // drawn again, off the JS thread
+    backgroundColor: () => (dirty() ? '#fef3c7' : '#ffffff'), // drawn again
+    height: () => (open() ? 120 : 64), // laid out again
+  }}>…</header>
+  <main scroll-y=${y}>…</main>`
+```
+
+| Phase | Properties | When the value changes |
+|---|---|---|
+| draw | `opacity`, `translateX`, `translateY`, `scale`, `visible`, `backgroundColor`, `borderColor`, `borderRadius` | the element is drawn again, nothing is laid out |
+| layout | `width`, `height`, `minWidth`, `minHeight`, `maxWidth`, `maxHeight`, `top`, `right`, `bottom`, `left`, `padding` and `margin` (and each side: `paddingTop`…), `gap` | the layout runs again, then drawing; no element is rebuilt |
+
+- A value is a constant, or a signal or a function, followed on its own. Read
+  the signal in the function, not while building the object: `opacity: o()`
+  never changes.
+- The first five draw properties also take a `MotionValue` or an interpolation
+  of one. It animates off the JS thread, as with `motion=${…}`, which stays.
+- A number is in px (dp on a phone); a layout property also takes a percentage
+  (`'50%'`), and `'auto'` where CSS has it. `null` leaves the property to the
+  classes.
+- `translateX` and `translateY` are one CSS property, `translate`: a change of
+  either writes both.
+- The server writes the values as they are at that time, motion values included.
+- Anything else throws `E_AURORA_INVALID_STYLE`: an unknown property (text
+  `color` and rotation among them), another unit, `padding` beside
+  `paddingTop`. A string, as before, sets any CSS: `style="…"`.
+- orbit draws the same object on a phone, where a draw value costs no layout
+  pass. `STYLE_PHASES` holds the table above.
+
 ## Dev live-reload (HMR)
 
 Pages are dynamic-imported per request; aurora dev-busts the page module by mtime, but a page's **transitive** imports (components/layouts/services) stay cached until you restart. Enable graph-aware SSR HMR with [`hot-hook`](https://github.com/Julien-R44/hot-hook):

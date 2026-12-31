@@ -264,6 +264,12 @@ export const E_AURORA_INVALID_MOTION = /* @__PURE__ */ createError<[string]>(
 	"E_AURORA_INVALID_MOTION",
 );
 
+/** A `style=${{ … }}` object named an unknown property, or gave one a value it does not take. */
+export const E_AURORA_INVALID_STYLE = /* @__PURE__ */ createError<[string]>(
+	"[aurora] %s",
+	"E_AURORA_INVALID_STYLE",
+);
+
 /** Effects kept re-running each other: one writes what another (or itself) reads, forever. */
 export const E_AURORA_REACTIVE_CYCLE = /* @__PURE__ */ createError<[number]>(
 	"[aurora] effects re-ran more than %d times in one update — an effect writes a signal that it, or an effect it triggers, reads",

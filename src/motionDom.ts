@@ -352,7 +352,8 @@ function valueBeside(
 /** Inline styles, per element: every bound key's current value. */
 const inlineState = new WeakMap<Element, Map<MotionKey, number>>();
 
-function hasStyle(el: Element): el is HTMLElement | SVGElement {
+/** @internal Whether `el` carries inline styles. */
+export function hasStyle(el: Element): el is HTMLElement | SVGElement {
 	return "style" in el && typeof Reflect.get(el, "style") === "object";
 }
 

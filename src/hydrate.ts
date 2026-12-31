@@ -1233,7 +1233,8 @@ function hydrateAttrSlot(
 	value: unknown,
 	cleanups: Disposer[],
 ): void {
-	// The server wrote nothing for these: they bind now, on the client.
+	// The server wrote nothing for these, or a style object's first values: they
+	// bind now, on the client.
 	if (bindsMotion(slot, el, value, cleanups)) return;
 	// Written only when it differs from what the element holds, so the first
 	// run leaves the attribute the server wrote alone.

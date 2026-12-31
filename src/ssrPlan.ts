@@ -74,6 +74,8 @@ interface WholeValue {
 	readonly close: string;
 	/** Can the attribute be left out, name and all? */
 	readonly optional: boolean;
+	/** Is it a `style`, which takes an object too? */
+	readonly style: boolean;
 }
 
 export type RenderStep = TextStep | BooleanStep | AttributeStep | UrlStep;
@@ -203,7 +205,12 @@ function readPlan(source: readonly string[]): RenderPlan | null {
 		let whole: WholeValue | undefined;
 		if (close !== undefined) {
 			const open = attributeSpelling(segment, scanner.attribute);
-			whole = { open: open ?? "", close, optional: open !== undefined };
+			whole = {
+				open: open ?? "",
+				close,
+				optional: open !== undefined,
+				style: scanner.attribute === "style",
+			};
 		}
 		const written = url === undefined ? text : url.before;
 		const open = whole?.open ?? "";
